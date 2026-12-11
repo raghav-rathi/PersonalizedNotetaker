@@ -18,6 +18,13 @@ const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 /** @type {ModelChoice[]} */
 const ANSWER_MODELS = [
     {
+        id: 'openai/gpt-6.3-astra',
+        label: 'GPT-6.3 Astra',
+        provider: 'openai',
+        reasoning: { quick: { effort: 'low' } },
+        firstTextMs: { quick: 8000, think: 20000 },
+    },
+    {
         id: 'openai/gpt-6-astra',
         label: 'GPT-6 Astra',
         provider: 'openai',
@@ -37,6 +44,15 @@ const ANSWER_MODELS = [
         provider: 'anthropic',
         reasoning: { quick: { effort: 'low' } },
         firstTextMs: { quick: 15000, think: 15000 },
+    },
+    // 2026-11-27, 13 interview turns with the Celonis prompt at low: no thinking tokens, first text median 1.6 s
+    // (Opus 3.2 s, Gemini 4 Neon 9.6 s), and the best answer in 38 of 78 blind rankings by three judges.
+    {
+        id: 'openai/gpt-6.2-sol',
+        label: 'GPT-6.2 Sol',
+        provider: 'openai',
+        reasoning: { quick: { effort: 'low' } },
+        firstTextMs: { quick: 8000, think: 8000 },
     },
     {
         id: 'openai/gpt-6.1-sol',

@@ -145,8 +145,10 @@ test("a quick answer keeps the model's own setting, and thinking uses the effort
     for (const effort of ['low', 'medium', 'high']) {
         assert.deepEqual(reasoning('anthropic/claude-haiku-5.5', effort, 'quick'), { enabled: false, exclude: true });
         // Astra can't turn reasoning off, so its quick answers stay at low.
+        assert.deepEqual(reasoning('openai/gpt-6.3-astra', effort, 'quick'), { effort: 'low', exclude: true });
         assert.deepEqual(reasoning('openai/gpt-6-astra', effort, 'quick'), { effort: 'low', exclude: true });
         assert.deepEqual(reasoning('anthropic/claude-haiku-5.5', effort, 'think'), { effort, exclude: true });
+        assert.deepEqual(reasoning('openai/gpt-6.3-astra', effort, 'think'), { effort, exclude: true });
         assert.deepEqual(reasoning('openai/gpt-6-astra', effort, undefined), { effort, exclude: true });
     }
     // Nothing picked yet, or a value this version doesn't know, thinks at low.
