@@ -1,7 +1,15 @@
 const { BrowserWindow, globalShortcut, ipcMain, screen, Menu } = require('electron');
 const path = require('node:path');
 const storage = require('../storage');
-const { startOptionTapMonitor, stopOptionTapMonitor } = require('./optionTapMonitor');
+const { markAltChordUsed, startOptionTapMonitor, stopOptionTapMonitor } = require('./optionTapMonitor');
+const {
+    attachFocusGuard,
+    canStartFocusGuardOnLaunch,
+    isFocusGuardSupported,
+    setFocusGuardClickThrough,
+    startFocusGuard,
+    syncFocusGuardBounds,
+} = require('./focusGuard');
 const { handleCodingCommand } = require('./gemini');
 const {
     canRegisterGlobalShortcut,
@@ -32,11 +40,7 @@ function isOverlayShown(mainWindow) {
 function setClickThrough(mainWindow, enabled) {
     mouseEventsIgnored = enabled;
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (enabled) {
-        mainWindow.setIgnoreMouseEvents(true, { forward: true });
-    } else {
-        mainWindow.setIgnoreMouseEvents(false);
-    }
+    setFocusGuardClickThrough(enabled);
     mainWindow.webContents.send('click-through-toggled', enabled);
 }
 
@@ -71,6 +75,17 @@ function restoreOverlayWindow(mainWindow) {
     mainWindow.showInactive();
 }
 
+function revealWindow(mainWindow, { focus = false } = {}) {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isFocusable()) {
+        mainWindow.show();
+        if (focus) mainWindow.focus();
+        mainWindow.moveTop?.();
+    } else {
+        restoreOverlayWindow(mainWindow);
+    }
+}
+
 function showOverlayWindow(mainWindow) {
     stealthHidden = false;
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -91,6 +106,7 @@ function setWindowFrame(mainWindow, width, height, x, y) {
     if (!wasResizable) {
         mainWindow.setResizable(false);
     }
+    syncFocusGuardBounds();
 }
 
 function getTopCenteredBounds(width, height) {
@@ -149,6 +165,7 @@ function createWindow(sendToRenderer, geminiSessionRef) {
         hasShadow: false,
         alwaysOnTop: true,
         ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+        ...(canStartFocusGuardOnLaunch() ? { focusable: false } : {}),
         skipTaskbar: isWin,
         roundedCorners: !isWin,
         autoHideMenuBar: true,
@@ -201,11 +218,17 @@ function createWindow(sendToRenderer, geminiSessionRef) {
         }
     }
 
+    attachFocusGuard(mainWindow, { markAltChordUsed });
+
     let hookStartedForWindow = false;
     const startHideShortcut = () => {
         if (hookStartedForWindow || mainWindow.isDestroyed()) return;
         hookStartedForWindow = true;
-        const startMonitor = () => startOptionTapMonitor(() => toggleOverlayVisibility(mainWindow));
+        const startMonitor = () => {
+            const monitorOn = startOptionTapMonitor(() => toggleOverlayVisibility(mainWindow));
+            const guardDone = startFocusGuard() || !isFocusGuardSupported();
+            return monitorOn && guardDone;
+        };
         if (startMonitor()) return;
         console.warn(
             isWin
@@ -228,13 +251,13 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     } else {
         mainWindow.once('ready-to-show', () => {
             if (!mainWindow.isDestroyed()) {
-                mainWindow.show();
+                revealWindow(mainWindow);
             }
             startHideShortcut();
         });
         setTimeout(() => {
             if (!mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-                mainWindow.show();
+                revealWindow(mainWindow);
             }
             startHideShortcut();
         }, 2000);
@@ -584,7 +607,7 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
                 overlayMode = null;
                 const full = getTopCenteredBounds(1100, 800);
                 setWindowFrame(mainWindow, full.width, full.height, full.x, full.y);
-                mainWindow.setIgnoreMouseEvents(false);
+                setClickThrough(mainWindow, false);
             }
         }
     });
@@ -636,5 +659,6 @@ module.exports = {
     toggleOverlayVisibility,
     hideOverlayWindow,
     showOverlayWindow,
+    revealWindow,
     keepWindowOnScreen,
 };

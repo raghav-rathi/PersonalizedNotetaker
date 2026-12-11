@@ -10,6 +10,7 @@
         "test:windows": "playwright test tests/windows-smoke.spec.js",
         "test:electron": "playwright test tests/electron-smoke.spec.js",
         "typecheck": "tsc -p jsconfig.performance.json",
+        "build:native:mac": "bash scripts/build-native-mac.sh",
         "benchmark:long-session": "node --expose-gc scripts/long-session-benchmark.js",
         "package": "electron-forge package",
         "make": "electron-forge make",

@@ -58,6 +58,10 @@ function handleMouseDown() {
     }
 }
 
+function markAltChordUsed() {
+    if (optionHeld) usedAsModifier = true;
+}
+
 function ensureAccessibility() {
     if (process.platform !== 'darwin') return true;
     try {
@@ -113,6 +117,7 @@ function stopOptionTapMonitor() {
 }
 
 module.exports = {
+    markAltChordUsed,
     startOptionTapMonitor,
     stopOptionTapMonitor,
 };

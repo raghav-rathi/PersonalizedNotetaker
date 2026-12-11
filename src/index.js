@@ -31,7 +31,7 @@ if (app.isPackaged) {
     }
 }
 
-const { createWindow } = require('./utils/window');
+const { createWindow, revealWindow } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
 const storage = require('./storage');
 const { startDiagnostics } = require('./utils/diagnostics');
@@ -45,9 +45,7 @@ let recoveringRenderer = false;
 
 function showMainWindow() {
     if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
-    mainWindow.show();
-    mainWindow.focus();
-    mainWindow.moveTop?.();
+    revealWindow(mainWindow, { focus: true });
 }
 
 function createTray() {
@@ -149,6 +147,7 @@ app.on('before-quit', () => {
     stopMacOSAudioCapture();
     try {
         require('./utils/optionTapMonitor').stopOptionTapMonitor();
+        require('./utils/focusGuard').stopFocusGuard();
     } catch (error) {
         // ignore
     }

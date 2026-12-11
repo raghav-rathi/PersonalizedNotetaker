@@ -101,7 +101,7 @@ export class AssistantView extends LitElement {
 
         .jump-latest {
             position: absolute;
-            right: calc(var(--space-md) + 48px);
+            right: calc(var(--space-md) + 96px);
             bottom: var(--space-md);
             z-index: 2;
             border: 1px solid var(--border);
@@ -360,7 +360,8 @@ export class AssistantView extends LitElement {
         }
 
         /* Always on screen at the bottom right, over the answers */
-        .analyze-btn {
+        .analyze-btn,
+        .type-btn {
             position: absolute;
             right: var(--space-md);
             bottom: var(--space-md);
@@ -383,7 +384,16 @@ export class AssistantView extends LitElement {
             overflow: hidden;
         }
 
-        .analyze-btn:hover:not(.analyzing) {
+        .type-btn {
+            right: calc(var(--space-md) + 48px);
+        }
+
+        .type-btn[hidden] {
+            display: none;
+        }
+
+        .analyze-btn:hover:not(.analyzing),
+        .type-btn:hover {
             border-color: var(--accent);
             background: var(--bg-surface);
         }
@@ -662,6 +672,7 @@ export class AssistantView extends LitElement {
         if (textInput && textInput.value.trim()) {
             const message = textInput.value.trim();
             textInput.value = '';
+            textInput.blur();
             this._inputOpen = false;
             await this.onSendText(message);
         }
@@ -674,8 +685,15 @@ export class AssistantView extends LitElement {
         } else if (e.key === 'Escape') {
             e.preventDefault();
             e.target.value = '';
+            e.target.blur();
             this._inputOpen = false;
         }
+    }
+
+    async handleTypeButton() {
+        this._inputOpen = true;
+        await this.updateComplete;
+        this.shadowRoot.querySelector('#textInput')?.focus();
     }
 
     // Typing into the overlay opens the message box with that first key already in it.
@@ -1046,6 +1064,22 @@ export class AssistantView extends LitElement {
                 <div class="response-container" id="responseContainer"></div>
                 <button class="jump-latest" ?hidden=${!this._showJumpToLatest} @click=${() => this.jumpToLatest()} type="button">
                     Jump to latest
+                </button>
+                <button class="type-btn" ?hidden=${this._inputOpen} @click=${this.handleTypeButton} title="Type a message" type="button">
+                    <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                    >
+                        <rect x="2" y="6" width="20" height="12" rx="2" />
+                        <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+                    </svg>
                 </button>
                 <button
                     class="analyze-btn ${this.isAnalyzing ? 'analyzing' : ''}"
