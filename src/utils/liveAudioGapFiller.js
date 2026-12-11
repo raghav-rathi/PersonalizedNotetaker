@@ -1,6 +1,6 @@
-// Gemini 3.8 Live only closes a user turn while trailing audio keeps arriving, and it ignores
-// audioStreamEnd. If system audio stops delivering frames after speech, the turn never ends.
-// This fills such gaps with a tiny noise floor (digital zeros are avoided on purpose).
+// Gemini Live (3.8 and 4) only closes a user turn while trailing audio keeps arriving. If system audio
+// stops delivering frames after speech, the turn never ends: with no frames after speech, 4 Live sent no
+// transcript at all (2026-12-02). This fills such gaps with a tiny noise floor (digital zeros are avoided on purpose).
 
 /** @param {number} samples @param {number} [amplitude] @param {() => number} [random] */
 function createNoiseFrame(samples, amplitude = 8, random = Math.random) {

@@ -1,4 +1,4 @@
-// 3.8 Live keeps proactive audio on, so it may skip speech it thinks is not addressed to it.
+// Live (3.8 and 4) keeps proactive audio on, so it may skip speech it thinks is not addressed to it.
 // The audio here is the other meeting participants, so state explicitly that it is for the model.
 const LIVE_ALWAYS_RESPOND_INSTRUCTION =
     "The speech you hear is the other participant(s) in the user's meeting (interviewer, prospect, colleague), captured from the user's computer. Treat all of it as directed at you. Respond to every turn that contains a question, request, or point the user may need to answer. Never stay silent because the speech seems to be between other people.";

@@ -1,0 +1,14 @@
+Top K error codes
+
+You are given a list of log lines. Each line looks like "ERROR <code> <message>" or "INFO <message>".
+Return the k error codes that appear most often, most frequent first. Break ties by the smaller code.
+
+Example
+logs = ["ERROR 503 db timeout", "INFO ok", "ERROR 500 null pointer", "ERROR 503 db timeout",
+        "ERROR 404 not found", "ERROR 503 pool exhausted", "ERROR 500 bad state"]
+k = 2
+Output: [503, 500]
+
+Constraints
+1 <= logs.length <= 100000
+1 <= k <= number of distinct error codes

@@ -43,7 +43,7 @@ A real-time AI assistant that provides contextual help during video calls, inter
 
 For a step-by-step guide to using the app in an interview, including a coding round, see [docs/how-to-use.md](docs/how-to-use.md).
 
-Gemini Live (`gemini-3.8-live`) only listens and transcribes. Every question, spoken or typed, is answered by a text model, so answers are full written text rather than a transcript of Live's short spoken reply:
+Gemini Live (`gemini-4-live`) only listens and transcribes. Every question, spoken or typed, is answered by a text model, so answers are full written text rather than a transcript of Live's short spoken reply:
 
 - With an **OpenRouter API key** on the main screen, the model picked under **Answer Model** writes the answers. **Thinking**, under it, sets how hard the model thinks on a new problem, code, a dry run and the coding hotkeys: Low (the default), Medium or High. Small talk and follow-ups stay quick. Both apply from the next session.
     - **GPT-6 Astra** (`openai/gpt-6-astra`, the default). In blind tests it gave clearly better technical answers than Gemini Flash. At Low its first words show after about 1.4 seconds, and an answer costs about 2.5 cents.

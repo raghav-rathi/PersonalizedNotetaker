@@ -68,7 +68,7 @@ let completedTurnsSinceSummary = 0;
 let lastSummaryAt = 0;
 let summaryInFlight = false;
 
-const GEMINI_LIVE_MODEL = 'gemini-3.8-live';
+const GEMINI_LIVE_MODEL = 'gemini-4-live';
 
 /** @param {string} prefix @param {{turnId?:string, sequenceBase?:number, lane?:'main'|'side', label?:string, focus?:boolean}} [options] */
 function createAnswerStream(prefix, { turnId = createTurnId(prefix), sequenceBase = 0, lane = 'main', label = '', focus = true } = {}) {
