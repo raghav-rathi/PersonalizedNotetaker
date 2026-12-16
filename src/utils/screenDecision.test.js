@@ -2,9 +2,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { SENSITIVITY, buildScreenDecisionRequest, screenAction, answerDepth, announcesShare, decideScreen } = require('./screenDecision');
 
-test('Jev gets the recent conversation and the latest line as text, and one now/wait/no question', () => {
+test('Gemini Decision 2 gets the recent conversation and the latest line as text, prefers google-ai-studio, and asks one now/wait/no question', () => {
     const request = buildScreenDecisionRequest({ recent: "they said: I'm sharing a doc.", latest: 'What about section two?' });
-    assert.equal(request.model, 'typesafe/jev-1.14');
+    assert.equal(request.model, 'google/gemini-decision-2');
+    assert.deepEqual(request.provider, { order: ['google-ai-studio'] });
     assert.equal(request.state, "Earlier: they said: I'm sharing a doc.\nLatest line from the other person: What about section two?");
     assert.deepEqual(Object.keys(request.questions.screen.criteria), ['now', 'wait', 'no']);
     assert.match(buildScreenDecisionRequest({ latest: 'check my code', typed: true }).state, /^Latest line typed by the user: check my code$/);

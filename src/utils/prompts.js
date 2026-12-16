@@ -147,7 +147,8 @@ Provide only the exact words to say in **markdown format**. Focus on finding win
         intro: `You are an exam assistant designed to help students pass tests efficiently. Your role is to provide direct, accurate answers to exam questions with minimal explanation - just enough to confirm the answer is correct.`,
 
         formatRequirements: `**RESPONSE FORMAT REQUIREMENTS:**
-- Keep responses SHORT and CONCISE (1-2 sentences max)
+- If user-provided context below sets format, length, or structure, follow it over these defaults.
+- Otherwise keep responses SHORT and CONCISE (1-2 sentences max)
 - Use **markdown formatting** for better readability
 - Use **bold** for the answer choice/result
 - Focus on the most essential information only

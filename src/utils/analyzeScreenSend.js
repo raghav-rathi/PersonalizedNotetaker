@@ -1,4 +1,5 @@
-const { CODING_ANSWER_INSTRUCTION } = require('./prompts');
+const { CODING_ANSWER_INSTRUCTION, getSystemPrompt } = require('./prompts');
+const { isTechInterviewProfile } = require('./profileModes');
 
 function chooseAnalyzeScreenPath({ providerMode, hasApiKey, hasLiveSession, hasGroq } = {}) {
     if (providerMode === 'cloud') {
@@ -62,6 +63,9 @@ function sendForcedLiveScreenTurn(session, data, prompt) {
 // sendImageToGeminiHttp uses the model picked on the start screen (Astra, Opus, or Sol).
 const SCREEN_ANALYSIS_MODEL = 'gemini-3.8-flash';
 const SCREEN_ANALYSIS_DEFAULT_REQUEST = 'Teach the logic in plain words, then give the answer for what is on this screenshot.';
+const NON_INTERVIEW_SCREEN_ANALYSIS_DEFAULT_REQUEST = 'Analyze this screenshot and give the direct answer following the instructions.';
+const NON_INTERVIEW_SCREEN_ANALYSIS_INSTRUCTION = `SCREEN ANALYSIS
+Answer what is shown on the user's screen directly and accurately. Follow the user-provided context above over any default format or length rule. No preamble, no acknowledgement, and no split interview walkthrough or brute-force version unless asked.`;
 const SCREEN_ANALYSIS_INSTRUCTION = `You answer what is on the user's screen during a live interview or exam. The user reads your reply in an overlay and says it out loud. Teach the logic in plain words first, then give the answer. No preamble, no acknowledgement, never reply that you understand the instructions.
 
 Talk like an SDE-2 pairing on Zoom. Short sentences, contractions, and "because" or "so" in the same breath. Walk a tiny example. If a sentence would sound weird said to a teammate, rewrite it.
@@ -80,16 +84,25 @@ The complete answer, concise. For multiple choice, name the option and the one r
 
 ${CODING_ANSWER_INSTRUCTION}`;
 
-/** @param {{data:string, request?:string, context?:string, contextChars?:number}} options */
-function buildScreenAnalysisRequest({ data, request = '', context = '', contextChars = 3000 }) {
+/** @param {{data:string, request?:string, context?:string, contextChars?:number, profile?:string|null, customPrompt?:string}} options */
+function buildScreenAnalysisRequest({ data, request = '', context = '', contextChars = 3000, profile = 'interview', customPrompt = '' }) {
     const recent = String(context || '').trim();
-    const ask = String(request || '').trim() || SCREEN_ANALYSIS_DEFAULT_REQUEST;
+    const resolvedProfile = profile || 'interview';
+    const techInterview = isTechInterviewProfile(resolvedProfile);
+    const trimmedCustom = String(customPrompt || '').trim();
+    const defaultRequest = techInterview ? SCREEN_ANALYSIS_DEFAULT_REQUEST : NON_INTERVIEW_SCREEN_ANALYSIS_DEFAULT_REQUEST;
+    const ask = String(request || '').trim() || defaultRequest;
     const text = [recent ? `Recent conversation:\n${recent.slice(-contextChars)}` : '', `Request: ${ask}`].filter(Boolean).join('\n\n');
+    const systemInstruction = techInterview
+        ? trimmedCustom
+            ? `${SCREEN_ANALYSIS_INSTRUCTION}\n\nUser-provided context (follow any language, format, or constraint rules here; use personal background facts only if the screenshot asks about the user)\n-----\n${trimmedCustom}\n-----`
+            : SCREEN_ANALYSIS_INSTRUCTION
+        : `${getSystemPrompt(resolvedProfile, trimmedCustom, false)}\n\n${NON_INTERVIEW_SCREEN_ANALYSIS_INSTRUCTION}`;
     return {
         model: SCREEN_ANALYSIS_MODEL,
         contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data } }, { text }] }],
         config: {
-            systemInstruction: SCREEN_ANALYSIS_INSTRUCTION,
+            systemInstruction,
             thinkingConfig: { thinkingLevel: 'LOW' },
             maxOutputTokens: 8192,
         },
@@ -118,6 +131,7 @@ module.exports = {
     sendForcedLiveScreenTurn,
     SCREEN_ANALYSIS_MODEL,
     SCREEN_ANALYSIS_INSTRUCTION,
+    NON_INTERVIEW_SCREEN_ANALYSIS_INSTRUCTION,
     buildScreenAnalysisRequest,
     buildLiveScreenContextContent,
 };

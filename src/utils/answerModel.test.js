@@ -2,9 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
     ANSWER_MODELS,
+    FALLBACK_ANSWER_MODEL,
     answerModelById,
     buildOpenRouterAnswerRequest,
-    toGeminiContents,
     createSseParser,
     streamOpenRouterAnswer,
     answerWithFallback,
@@ -145,8 +145,10 @@ test("a quick answer keeps the model's own setting, and thinking uses the effort
     for (const effort of ['low', 'medium', 'high']) {
         assert.deepEqual(reasoning('anthropic/claude-haiku-5.5', effort, 'quick'), { enabled: false, exclude: true });
         // Astra can't turn reasoning off, so its quick answers stay at low.
+        assert.deepEqual(reasoning('openai/gpt-6.3-astra', effort, 'quick'), { effort: 'low', exclude: true });
         assert.deepEqual(reasoning('openai/gpt-6-astra', effort, 'quick'), { effort: 'low', exclude: true });
         assert.deepEqual(reasoning('anthropic/claude-haiku-5.5', effort, 'think'), { effort, exclude: true });
+        assert.deepEqual(reasoning('openai/gpt-6.3-astra', effort, 'think'), { effort, exclude: true });
         assert.deepEqual(reasoning('openai/gpt-6-astra', effort, undefined), { effort, exclude: true });
     }
     // Nothing picked yet, or a value this version doesn't know, thinks at low.
@@ -192,22 +194,17 @@ test('a saved model that no longer exists falls back to the first model', () => 
     assert.equal(answerModelById(undefined).id, ANSWER_MODELS[0].id);
 });
 
-test('the Gemini fallback gets the same conversation, with assistant turns as model turns', () => {
-    const contents = toGeminiContents([
-        { role: 'user', text: 'NEW PROBLEM', imageJpeg: 'AAAA' },
-        // A turn whose reply never arrived leaves two user turns in a row.
-        { role: 'user', text: 'they said: what about duplicates?' },
-        { role: 'assistant', text: 'LANE: SIDE\nThey stay.' },
-        { role: 'user', text: 'command: next step' },
-    ]);
-    assert.deepEqual(contents, [
-        {
-            role: 'user',
-            parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'AAAA' } }, { text: 'NEW PROBLEM' }, { text: 'they said: what about duplicates?' }],
-        },
-        { role: 'model', parts: [{ text: 'LANE: SIDE\nThey stay.' }] },
-        { role: 'user', parts: [{ text: 'command: next step' }] },
-    ]);
+test('the OpenRouter fallback model omits provider pinning so OpenRouter routes across healthy providers', () => {
+    const request = buildOpenRouterAnswerRequest({
+        model: FALLBACK_ANSWER_MODEL,
+        systemPrompt: 'system',
+        messages: [{ role: 'user', text: 'What is a B-tree?' }],
+        maxTokens: 2048,
+        depth: 'quick',
+    });
+    assert.equal(request.model, 'google/gemini-3.8-flash');
+    assert.equal(request.provider, undefined);
+    assert.deepEqual(request.reasoning, { effort: 'low', exclude: true });
 });
 
 test('Gemini answers when Astra fails before showing any text', async () => {

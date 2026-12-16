@@ -30,6 +30,7 @@ export class AssistantView extends LitElement {
             line-height: var(--line-height);
             background: var(--bg-app);
             padding: var(--space-sm) var(--space-md);
+            margin-right: 6px;
             scroll-behavior: auto;
             user-select: text;
             cursor: text;
@@ -101,8 +102,8 @@ export class AssistantView extends LitElement {
 
         .jump-latest {
             position: absolute;
-            right: calc(var(--space-md) + 48px);
-            bottom: var(--space-md);
+            right: 116px;
+            bottom: 20px;
             z-index: 2;
             border: 1px solid var(--border);
             background: var(--bg-elevated);
@@ -360,10 +361,11 @@ export class AssistantView extends LitElement {
         }
 
         /* Always on screen at the bottom right, over the answers */
-        .analyze-btn {
+        .analyze-btn,
+        .type-btn {
             position: absolute;
-            right: var(--space-md);
-            bottom: var(--space-md);
+            right: 20px;
+            bottom: 20px;
             z-index: 3;
             background: var(--bg-elevated);
             border: 1px solid var(--border);
@@ -383,7 +385,16 @@ export class AssistantView extends LitElement {
             overflow: hidden;
         }
 
-        .analyze-btn:hover:not(.analyzing) {
+        .type-btn {
+            right: 68px;
+        }
+
+        .type-btn[hidden] {
+            display: none;
+        }
+
+        .analyze-btn:hover:not(.analyzing),
+        .type-btn:hover {
             border-color: var(--accent);
             background: var(--bg-surface);
         }
@@ -421,6 +432,7 @@ export class AssistantView extends LitElement {
         screen: { type: String },
         currentResponseIndex: { type: Number },
         selectedProfile: { type: String },
+        codingMode: { type: Boolean },
         onSendText: { type: Function },
         shouldAnimateResponse: { type: Boolean },
         isAnalyzing: { type: Boolean, state: true },
@@ -437,6 +449,7 @@ export class AssistantView extends LitElement {
         this.screen = 'main';
         this.currentResponseIndex = -1;
         this.selectedProfile = 'interview';
+        this.codingMode = false;
         this.onSendText = () => {};
         this._inputOpen = false;
         this.isAnalyzing = false;
@@ -662,6 +675,7 @@ export class AssistantView extends LitElement {
         if (textInput && textInput.value.trim()) {
             const message = textInput.value.trim();
             textInput.value = '';
+            textInput.blur();
             this._inputOpen = false;
             await this.onSendText(message);
         }
@@ -674,8 +688,15 @@ export class AssistantView extends LitElement {
         } else if (e.key === 'Escape') {
             e.preventDefault();
             e.target.value = '';
+            e.target.blur();
             this._inputOpen = false;
         }
+    }
+
+    async handleTypeButton() {
+        this._inputOpen = true;
+        await this.updateComplete;
+        this.shadowRoot.querySelector('#textInput')?.focus();
     }
 
     // Typing into the overlay opens the message box with that first key already in it.
@@ -881,11 +902,7 @@ export class AssistantView extends LitElement {
 
     updated(changedProperties) {
         super.updated(changedProperties);
-        if (['responses', 'labels', 'screen', 'currentResponseIndex'].some(name => changedProperties.has(name))) {
-            this._syncTranscript();
-        }
-
-        if (changedProperties.has('selectedProfile') && this.responses.length === 0) {
+        if (['responses', 'labels', 'screen', 'currentResponseIndex', 'selectedProfile', 'codingMode'].some(name => changedProperties.has(name))) {
             this._syncTranscript();
         }
 
@@ -933,14 +950,17 @@ export class AssistantView extends LitElement {
         if (labelNode && labelNode.textContent !== label) labelNode.textContent = label;
         const body = card.querySelector('.answer-body');
         if (!body) return;
-        if (this._renderedContent.get(card) === content) return;
+        const { usesTwoPartScreen } = window.require('./utils/profileModes');
+        const allowSplit = usesTwoPartScreen(this.selectedProfile, { codingMode: this.codingMode });
+        const renderKey = `${allowSplit ? '1' : '0'}:${content}`;
+        if (this._renderedContent.get(card) === renderKey) return;
         const { splitCodeColumn } = window.require('./utils/answerFormatting');
-        const { left, right } = splitCodeColumn(content);
+        const { left, right } = allowSplit ? splitCodeColumn(content) : { left: content, right: '' };
         body.classList.toggle('split', Boolean(right));
         body.innerHTML = right
             ? `<div class="answer-col">${this.renderMarkdown(left)}</div><div class="answer-col code">${this.renderMarkdown(right)}</div>`
             : this.renderMarkdown(content);
-        this._renderedContent.set(card, content);
+        this._renderedContent.set(card, renderKey);
     }
 
     _updateFocusedCard() {
@@ -1046,6 +1066,22 @@ export class AssistantView extends LitElement {
                 <div class="response-container" id="responseContainer"></div>
                 <button class="jump-latest" ?hidden=${!this._showJumpToLatest} @click=${() => this.jumpToLatest()} type="button">
                     Jump to latest
+                </button>
+                <button class="type-btn" ?hidden=${this._inputOpen} @click=${this.handleTypeButton} title="Type a message" type="button">
+                    <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                    >
+                        <rect x="2" y="6" width="20" height="12" rx="2" />
+                        <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
+                    </svg>
                 </button>
                 <button
                     class="analyze-btn ${this.isAnalyzing ? 'analyzing' : ''}"

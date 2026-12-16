@@ -1,6 +1,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseLaneHeader, splitSideUpdate, isReplaceableAnswer, resolveLane, isBackchannel } = require('./answerLanes');
+const {
+    SINGLE_SCREEN_LANE_INSTRUCTION,
+    parseLaneHeader,
+    splitSideUpdate,
+    isReplaceableAnswer,
+    resolveLane,
+    isBackchannel,
+} = require('./answerLanes');
 
 test('a streaming reply waits for the whole LANE line, then shows only the answer', () => {
     assert.deepEqual(parseLaneHeader('LA'), { status: 'pending' });
@@ -47,8 +54,17 @@ test('new speech may rewrite an answer only until it has been on screen for the 
 test('a follow-up with no main answer on screen goes to the main screen', () => {
     assert.equal(resolveLane('side', { hasMainAnswer: false }), 'main');
     assert.equal(resolveLane('side', { hasMainAnswer: true }), 'side');
+    assert.equal(resolveLane('side', { hasMainAnswer: true, allowSide: false }), 'main');
+    assert.equal(resolveLane('none', { hasMainAnswer: true, allowSide: false }), 'none');
     assert.equal(resolveLane(null, { hasMainAnswer: true }), 'main');
     assert.equal(resolveLane('none', { hasMainAnswer: false }), 'none');
+});
+
+test('single-screen lane instruction supports MAIN and NONE without mentioning a second screen', () => {
+    assert.match(SINGLE_SCREEN_LANE_INSTRUCTION, /LANE: MAIN/);
+    assert.match(SINGLE_SCREEN_LANE_INSTRUCTION, /LANE: NONE/);
+    assert.doesNotMatch(SINGLE_SCREEN_LANE_INSTRUCTION, /LANE: SIDE/);
+    assert.doesNotMatch(SINGLE_SCREEN_LANE_INSTRUCTION, /two screens/i);
 });
 
 test('acknowledgements are recognised, questions and "go ahead" are not', () => {

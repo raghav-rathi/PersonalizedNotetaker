@@ -39,6 +39,7 @@ const DEFAULT_PREFERENCES = {
     // The Tech Meeting profile answers from this name and context, edited in the app (AI Customization or the overlay).
     meetingName: 'Bharat',
     meetingContext: '',
+    transcriptionModel: 'elevenlabs/scribe-v3-live',
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults

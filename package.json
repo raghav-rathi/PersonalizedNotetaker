@@ -10,6 +10,7 @@
         "test:windows": "playwright test tests/windows-smoke.spec.js",
         "test:electron": "playwright test tests/electron-smoke.spec.js",
         "typecheck": "tsc -p jsconfig.performance.json",
+        "build:native:mac": "bash scripts/build-native-mac.sh",
         "benchmark:long-session": "node --expose-gc scripts/long-session-benchmark.js",
         "package": "electron-forge package",
         "make": "electron-forge make",
@@ -32,7 +33,6 @@
         "node-abi": "3.96.0"
     },
     "dependencies": {
-        "@google/genai": "^2.19.0",
         "@huggingface/transformers": "^3.8.1",
         "electron-squirrel-startup": "^1.0.1",
         "ollama": "^0.6.3",
