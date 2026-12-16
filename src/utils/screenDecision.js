@@ -1,15 +1,14 @@
-// Decides whether answering a question needs what is on the user's screen right now. Jev (TypeSafe,
-// through OpenRouter's Decisions API) reads the recent conversation as text and returns probabilities
-// for "now", "wait" and "no" in about half a second, for about $0.00002. Text only: an image would put
-// Jev in its slower, less accurate long-context mode.
-// The same call also decides how hard the answer model thinks (DEPTH_QUESTION); on 2026-10-17 it sorted
-// 16 of 16 interview lines right and added about 12 ms.
-const DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
-const JEV_MODEL = 'typesafe/jev-1.14';
-// How sure Jev must be that the screen is needed, per the Settings choice.
+// Decides whether answering a question needs what is on the user's screen right now. Gemini Decision 2
+// (through OpenRouter's Decisions API, preferring google-ai-studio for ~235 ms latency with Vertex fallback)
+// reads the recent conversation as text and returns probabilities for "now", "wait" and "no" for ~$0.00004.
+// The same call also decides how hard the answer model thinks (DEPTH_QUESTION).
+const DECISIONS_URL = 'https://openrouter.ai/api/v1/decisions';
+const DECISION_MODEL = 'google/gemini-decision-2';
+const DECISION_PROVIDER = { order: ['google-ai-studio'] };
+// How sure the decision model must be that the screen is needed, per the Settings choice.
 const SENSITIVITY = { more: 0.3, balanced: 0.5, fewer: 0.7 };
 // A line that announces sharing ("I'm sharing my Kibana dashboard now") can score highest on "now", yet still
-// gives "wait" at least this much; plain questions gave at most 0.09 on 2026-10-16.
+// gives "wait" at least this much; plain questions stay well below this threshold.
 const SHARE_HINT = 0.2;
 
 const SCREEN_QUESTION = {
@@ -49,7 +48,8 @@ const DEPTH_QUESTION = {
 function buildScreenDecisionRequest({ recent = '', latest, typed = false, profile = null }) {
     const who = typed ? 'Latest line typed by the user' : 'Latest line from the other person';
     return {
-        model: JEV_MODEL,
+        model: DECISION_MODEL,
+        provider: DECISION_PROVIDER,
         state: `${recent.trim() ? `Earlier: ${recent.trim()}\n` : ''}${who}: ${latest}`,
         questions: { screen: profile === 'meeting' ? MEETING_SCREEN_QUESTION : SCREEN_QUESTION, depth: DEPTH_QUESTION },
     };
