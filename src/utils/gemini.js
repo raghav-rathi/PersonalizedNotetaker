@@ -1,10 +1,8 @@
-const { GoogleGenAI, ThinkingLevel } = require('@google/genai');
 const { BrowserWindow, ipcMain, net, shell } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
 const { getSystemPrompt, buildMeetingContextBlock, CODING_ANSWER_INSTRUCTION } = require('./prompts');
 const {
-    getApiKey,
     getGroqApiKey,
     getOpenRouterApiKey,
     incrementCharUsage,
@@ -13,29 +11,37 @@ const {
     startSessionArchive,
     appendSessionRecord,
     flushSessionArchive,
-    getArchivedSession,
 } = require('../storage');
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { captureScreenStill } = require('./screenStill');
 const { SENSITIVITY, announcesShare, decideScreen } = require('./screenDecision');
-const {
-    chooseAnalyzeScreenPath,
-    sendForcedLiveScreenTurn,
-    buildScreenAnalysisRequest,
-    buildLiveScreenContextContent,
-} = require('./analyzeScreenSend');
+const { chooseAnalyzeScreenPath, buildScreenAnalysisRequest } = require('./analyzeScreenSend');
 const { BoundedAudioQueue, validateAudioFrame } = require('./audioPipeline');
 const { ConnectionGeneration } = require('./connectionGeneration');
 const { createTurnId, emitAnswer } = require('./answerEvents');
 const { buildRelevantContext } = require('./historyStore');
-const { connectGeminiLive } = require('./geminiLiveTransport');
-const { buildGeminiLiveSessionConfig, isLiveServerInterrupt } = require('./geminiLiveSessionConfig');
+const { connectOpenRouterRealtime, transcriptionModelById, isFatalRealtimeClose } = require('./openRouterRealtime');
 const { LiveAudioGapFiller } = require('./liveAudioGapFiller');
-const { LiveTurnWatchdog } = require('./liveTurnWatchdog');
-const { formatLiveAnswerText, formatAnswerForDisplay } = require('./answerFormatting');
+const { formatAnswerForDisplay } = require('./answerFormatting');
 const { nextVoiceQuestion, questionText } = require('./questionMerge');
-const { streamOpenRouterAnswer, answerWithFallback, toGeminiContents, answerModelById } = require('./answerModel');
-const { LANE_INSTRUCTION, parseLaneHeader, splitSideUpdate, isReplaceableAnswer, resolveLane, isBackchannel } = require('./answerLanes');
+const {
+    OPENROUTER_URL,
+    SUMMARY_MODEL_ID,
+    FALLBACK_ANSWER_MODEL,
+    streamOpenRouterAnswer,
+    answerWithFallback,
+    answerModelById,
+} = require('./answerModel');
+const {
+    LANE_INSTRUCTION,
+    SINGLE_SCREEN_LANE_INSTRUCTION,
+    parseLaneHeader,
+    splitSideUpdate,
+    isReplaceableAnswer,
+    resolveLane,
+    isBackchannel,
+} = require('./answerLanes');
+const { isTechInterviewProfile, usesTwoPartScreen } = require('./profileModes');
 const { CODING_COMMANDS, EXIT_WORDS, NEW_PROBLEM_WORDS, loadCodingSkill, ensureUserSkillFile, CodingSession } = require('./codingSession');
 
 // Lazy-loaded to avoid circular dependency (localai.js imports from gemini.js)
@@ -68,7 +74,8 @@ let completedTurnsSinceSummary = 0;
 let lastSummaryAt = 0;
 let summaryInFlight = false;
 
-const GEMINI_LIVE_MODEL = 'gemini-4-live';
+let activeTranscriptionModelId = '';
+let realtimeCostUsd = 0;
 
 /** @param {string} prefix @param {{turnId?:string, sequenceBase?:number, lane?:'main'|'side', label?:string, focus?:boolean}} [options] */
 function createAnswerStream(prefix, { turnId = createTurnId(prefix), sequenceBase = 0, lane = 'main', label = '', focus = true } = {}) {
@@ -86,139 +93,42 @@ function createAnswerStream(prefix, { turnId = createTurnId(prefix), sequenceBas
     };
 }
 
-function formatSpeakerResults(results) {
-    let text = '';
-    for (const result of results) {
-        if (result.transcript && result.speakerId) {
-            const speakerLabel = `Speaker ${result.speakerId}`;
-            text += `[${speakerLabel}]: ${result.transcript}\n`;
-        }
-    }
-    return text;
-}
-
-module.exports.formatSpeakerResults = formatSpeakerResults;
-
-// 3.1 delivers one full utterance (or a cumulative snapshot), not 2.5-style
-// character deltas. Replace when the new text is the same turn growing;
-// append only when it is a genuinely new fragment.
-function mergeLiveInputTranscription(previous, incoming) {
-    const next = String(incoming || '')
+function handleRealtimeTranscript(text) {
+    const clean = String(text || '')
         .replace(/\s+/g, ' ')
         .trim();
-    if (!next) {
-        return previous || '';
-    }
-    const prev = String(previous || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-    if (!prev) {
-        return next;
-    }
-    if (next === prev) {
-        return prev;
-    }
-    if (next.startsWith(prev)) {
-        return next;
-    }
-    if (prev.startsWith(next)) {
-        return prev;
-    }
-    return `${prev} ${next}`;
-}
-
-function ingestLiveInputTranscription(message) {
-    const input = message.serverContent?.inputTranscription;
-    if (!input) {
-        return false;
-    }
-
-    let incoming = '';
-    if (input.results?.length) {
-        incoming = formatSpeakerResults(input.results);
-    } else if (input.text) {
-        incoming = input.text;
-    }
-    if (!incoming.trim()) {
-        return false;
-    }
-
-    currentTranscription = mergeLiveInputTranscription(currentTranscription, incoming);
-    return true;
-}
-
-function ingestLiveOutputTranscription(message) {
-    const incoming = message.serverContent?.outputTranscription?.text;
-    if (!incoming || !String(incoming).trim()) {
-        return false;
-    }
-
-    liveOutputText = mergeLiveInputTranscription(liveOutputText, incoming);
-    liveTurnWatchdog.outputReceived();
-    // In BYOK the text model writes the visible answer. Live's spoken reply stays hidden unless that answer fails.
-    if (textAnswersEnabled() && !liveAnswerFallbackPending) return true;
-    if (!liveTurnId) liveTurnId = createTurnId('live');
-    emitAnswer(sendToRenderer, liveTurnId, liveOutputStarted ? 'update' : 'start', formatLiveAnswerText(liveOutputText), liveOutputSequence++);
-    liveOutputStarted = true;
-    sendToRenderer('update-status', 'Responding...');
-    return true;
-}
-
-function finalizeLiveConversationTurn() {
-    liveTurnWatchdog.turnEnded();
-    const input = currentTranscription.trim();
-    const output = formatLiveAnswerText(liveOutputText);
-    if (input && !output) liveUnansweredTurns++;
-    liveInputTurnSeq++;
-    if (input) rememberHeard(input);
-    if (input && currentSessionId) {
+    if (!clean) return;
+    rememberHeard(clean);
+    if (currentSessionId) {
         appendSessionRecord(currentSessionId, {
             id: `${currentSessionId}:transcript:${++transcriptSequence}`,
             type: 'transcript',
             timestamp: Date.now(),
-            transcription: input,
+            transcription: clean,
         }).catch(error => sendToRenderer('update-status', `History error: ${error.message}`));
     }
-    if (output && (!textAnswersEnabled() || liveAnswerFallbackPending)) {
-        if (!liveTurnId) liveTurnId = createTurnId('live');
-        emitAnswer(sendToRenderer, liveTurnId, 'complete', output, liveOutputSequence++);
-        saveConversationTurn(input || '(audio)', output);
-        liveAnswerFallbackPending = false;
+    if (!currentTranscription && isBackchannel(clean)) {
+        if (codingSession.active) codingSession.addTurn({ text: `they said: ${clean}` }).reply = 'LANE: NONE';
+        return;
     }
-    currentTranscription = '';
-    liveOutputText = '';
-    liveOutputStarted = false;
-    liveTurnId = null;
-    liveOutputSequence = 0;
-    messageBuffer = '';
-    awaitingLateTranscript = false;
+    currentTranscription = currentTranscription ? `${currentTranscription} ${clean}` : clean;
+    scheduleAnswerForVoiceTurn();
 }
 
 function resetLiveConversationBuffers() {
-    liveTurnWatchdog.turnEnded();
-    stalledTurnPending = false;
     liveInputTurnSeq++;
     currentTranscription = '';
-    liveOutputText = '';
-    liveOutputStarted = false;
-    liveTurnId = null;
-    liveOutputSequence = 0;
-    messageBuffer = '';
-    awaitingLateTranscript = false;
-    clearTranscriptionSilenceTimer();
-    clearLateTranscriptionTimer();
 }
 
 // Audio capture variables
 let systemAudioProc = null;
-let messageBuffer = '';
 
-// Gemini audio send serialization
+// Realtime audio send serialization
 let geminiSendLock = false;
 const geminiAudioQueue = new BoundedAudioQueue({
     sampleRate: 16000,
     maxDurationMs: 2000,
-    onGap: gap => console.warn('Dropped stale Gemini audio frame:', gap.sequence),
+    onGap: gap => console.warn('Dropped stale realtime audio frame:', gap.sequence),
 });
 let geminiAudioSequence = 0;
 let congestionStartedAt = 0;
@@ -229,54 +139,24 @@ const liveGapFiller = new LiveAudioGapFiller({
         if (currentProviderMode === 'byok' && global.geminiSessionRef?.current) enqueueLivePcm(pcm, 16000, global.geminiSessionRef, true);
     },
 });
-let sessionResumptionHandle = null;
 let reconnectInFlight = false;
 const liveConnections = new ConnectionGeneration();
-let pendingLiveImage = null;
-let liveImageSendInFlight = false;
 let lastScreenshotJpeg = null;
 let pendingTypedQuestion = null;
-let liveTurnId = null;
-let liveOutputSequence = 0;
-// Set when the watchdog finished a turn itself; the stalled turn's late interrupted/turnComplete is then ignored.
-let stalledTurnPending = false;
-let liveUnansweredTurns = 0;
-let liveStalledTurns = 0;
-const liveTurnWatchdog = new LiveTurnWatchdog({
-    onStall: () => {
-        console.warn('Gemini Live answer stalled without turnComplete; finishing the turn');
-        liveStalledTurns++;
-        stalledTurnPending = true;
-        finalizeLiveConversationTurn();
-        sendToRenderer('update-status', 'Listening...');
-    },
-});
 global.getMeetingDiagnostics = () => {
     const gaps = liveGapFiller.stats();
     return {
         providerMode: currentProviderMode,
+        transcriptionModel: activeTranscriptionModelId,
+        realtimeCostUsd: Number(realtimeCostUsd.toFixed(6)),
         audioQueueFrames: geminiAudioQueue.length,
         audioQueueMs: Math.round(geminiAudioQueue.durationMs),
         reconnecting: reconnectInFlight,
         summaryRunning: summaryInFlight,
         audioGapsFilled: gaps.gapsFilled,
         longestAudioGapMs: gaps.longestGapMs,
-        liveUnansweredTurns,
-        liveStalledTurns,
     };
 };
-
-// 3.1 batches inputTranscription after the utterance, so this timer starts
-// once the full text arrives — not mid-sentence like 2.5 incremental chunks.
-function clientSilenceTimeoutMs() {
-    return getPreferences().vadPreset === 'patient' ? 900 : 600;
-}
-const LATE_TRANSCRIPT_MS = 800;
-let transcriptionSilenceTimer = null;
-let lateTranscriptionTimer = null;
-let awaitingLateTranscript = false;
-let liveOutputText = '';
-let liveOutputStarted = false;
 
 // Groq Whisper VAD state
 const WHISPER_SILENCE_THRESHOLD = 0.008; // RMS energy below this = silence
@@ -303,27 +183,11 @@ let reconnectAttempts = 0;
 let reconnectStartedAt = 0;
 const MAX_RECONNECT_MS = 60000;
 
-function isFatalConnectionClose(event) {
-    return event?.code === 1008 || /auth|api.?key|permission|invalid argument|configuration/i.test(event?.reason || '');
-}
-
 function sendToRenderer(channel, data) {
     const windows = BrowserWindow.getAllWindows();
     if (windows.length > 0) {
         windows[0].webContents.send(channel, data);
     }
-}
-
-// Build context message for session restoration
-function buildContextMessage() {
-    const lastTurns = conversationHistory.slice(-20);
-    const validTurns = lastTurns.filter(turn => turn.transcription?.trim() && turn.ai_response?.trim());
-
-    if (validTurns.length === 0) return null;
-
-    const contextLines = validTurns.map(turn => `[Interviewer]: ${turn.transcription.trim()}\n[Your answer]: ${turn.ai_response.trim()}`);
-
-    return `Session reconnected. Here's the conversation so far:\n\n${contextLines.join('\n\n')}\n\nContinue from here.`;
 }
 
 // Conversation management functions
@@ -402,19 +266,30 @@ function scheduleMeetingSummary() {
     if (summaryInFlight || completedTurnsSinceSummary < 12 || (lastSummaryAt && Date.now() - lastSummaryAt < 5 * 60 * 1000)) return;
     const sessionId = currentSessionId;
     const turns = conversationHistory.slice(-12);
-    const apiKey = getApiKey();
-    if (!sessionId || !apiKey) return;
+    const openRouterKey = getOpenRouterApiKey();
+    if (!sessionId || !openRouterKey) return;
     summaryInFlight = true;
     Promise.resolve()
         .then(async () => {
-            const ai = new GoogleGenAI({ apiKey });
             const prompt = `Update the structured meeting summary. Keep decisions, constraints, names, unresolved questions, and supporting turn IDs. Return concise plain text.\n\nPrevious summary:\n${currentSummary}\n\nNew turns:\n${JSON.stringify(turns)}`;
-            const response = await ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
-                contents: prompt,
-                config: { maxOutputTokens: 1000, thinkingConfig: { thinkingBudget: 0 } },
+            const response = await fetch(OPENROUTER_URL, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${openRouterKey}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    model: SUMMARY_MODEL_ID,
+                    messages: [{ role: 'user', content: prompt }],
+                    max_tokens: 1000,
+                    stream: false,
+                }),
             });
-            const summary = String(response.text || '').trim();
+            if (!response.ok) {
+                throw new Error(`OpenRouter summary ${response.status}: ${(await response.text()).slice(0, 150)}`);
+            }
+            const data = await response.json();
+            const summary = String(data.choices?.[0]?.message?.content || '').trim();
             if (!summary || sessionId !== currentSessionId) return;
             currentSummary = summary;
             completedTurnsSinceSummary = 0;
@@ -477,17 +352,13 @@ function composeUserTurn(text) {
     return `${context}\n\nCurrent user question (answer using the full conversation and any screen context above):\n${text}`;
 }
 
-// Gemini Live can only answer by speaking, and the transcript of that speech gives short, unformatted
-// answers. In BYOK mode Live listens and transcribes, and a text model writes every answer shown:
-// the model picked on the start screen, through OpenRouter, when that key is saved (answerModel.js),
-// otherwise Gemini Flash.
-// Answers go to one of two screens (answerLanes.js): the main screen keeps the answer being read and
-// counter-questions get the second screen. Coding mode (codingSession.js) runs the DSA skill as one
-// conversation per problem.
-const GEMINI_ANSWER_MODEL = 'gemini-3.8-flash';
+// In BYOK mode OpenRouter Realtime listens and transcribes, and the text model picked on the start
+// screen writes every answer through OpenRouter (falling back to Gemini 3.8 Flash on OpenRouter).
+// Answers go to one of two screens (answerLanes.js) in tech interview profiles; Coding mode
+// (codingSession.js) runs the DSA/LLD/HLD skill as one conversation per problem.
 const ANSWER_MAX_OUTPUT_TOKENS = 8192;
-// 3.x sends the question transcript in snapshots; wait for it to settle before answering.
-const ANSWER_DEBOUNCE_MS = 400;
+// Realtime VAD already detects end-of-speech on the server; brief debounce merges back-to-back chunks.
+const ANSWER_DEBOUNCE_MS = 150;
 const ANSWER_CONTEXT_CHARS = 6000;
 // Every answer stream starts above all earlier sequences, so a merged question can replace its card.
 const ANSWER_SEQUENCE_STEP = 1000000;
@@ -496,14 +367,10 @@ const CODING_COMMAND_DEBOUNCE_MS = 1500;
 // Interviewer speech from this far back goes with a new coding problem, in case they read it out.
 const HEARD_WINDOW_MS = 3 * 60 * 1000;
 const MAX_TRACKED_CARDS = 300;
-let answerClient = null;
-let answerClientKey = '';
 let answerTimer = null;
 let answerSequenceBase = 0;
 let liveInputTurnSeq = 0;
 let lastVoiceQuestion = null;
-// Set when a text answer fails, so Live's own spoken answer is shown for the turn instead.
-let liveAnswerFallbackPending = false;
 /** @typedef {{abort:AbortController, turnId:string, codingTurn:import('./codingSession').CodingTurn|null}} AnswerRequest */
 // Every running answer request, so a reset or a newer question can cancel it and stop its billing.
 /** @type {Set<AnswerRequest>} */
@@ -540,15 +407,6 @@ const codingSession = new CodingSession();
 
 function textAnswersEnabled() {
     return currentProviderMode === 'byok';
-}
-
-// Shared by text answers and screen analysis so the HTTPS connection stays warm.
-function getTextModelClient(apiKey) {
-    if (!answerClient || answerClientKey !== apiKey) {
-        answerClient = new GoogleGenAI({ apiKey });
-        answerClientKey = apiKey;
-    }
-    return answerClient;
 }
 
 function rememberHeard(text) {
@@ -597,7 +455,6 @@ function cancelTextAnswers() {
     clearTimeout(answerTimer);
     answerTimer = null;
     lastVoiceQuestion = null;
-    liveAnswerFallbackPending = false;
     screenShareAt = 0;
     waitingAsks.clear();
     codingProblemStart++;
@@ -614,14 +471,18 @@ function scheduleAnswerForVoiceTurn() {
     clearTimeout(answerTimer);
     answerTimer = setTimeout(() => {
         answerTimer = null;
-        if (lastVoiceQuestion?.turnSeq === turnSeq && lastVoiceQuestion.fragment === fragment) return;
-        if (isBackchannel(fragment)) {
+        const readyFragment = currentTranscription.trim();
+        currentTranscription = '';
+        liveInputTurnSeq++;
+        if (!readyFragment) return;
+        if (lastVoiceQuestion?.turnSeq === turnSeq && lastVoiceQuestion.fragment === readyFragment) return;
+        if (isBackchannel(readyFragment)) {
             // "Okay" or "mm-hmm" needs no answer and must not join the question before it. Coding mode
             // still logs it, since "yes" can confirm an assumption.
-            if (codingSession.active) codingSession.addTurn({ text: `they said: ${fragment}` }).reply = 'LANE: NONE';
+            if (codingSession.active) codingSession.addTurn({ text: `they said: ${readyFragment}` }).reply = 'LANE: NONE';
             return;
         }
-        lastVoiceQuestion = upcomingVoiceQuestion(fragment, turnSeq, () => createTurnId('answer'));
+        lastVoiceQuestion = upcomingVoiceQuestion(readyFragment, turnSeq, () => createTurnId('answer'));
         answerSpokenQuestion(questionText(lastVoiceQuestion), lastVoiceQuestion.turnId);
     }, ANSWER_DEBOUNCE_MS);
     // ponytail: one Jev call per piece of speech (about $0.00002 each); the superseded call is aborted.
@@ -752,27 +613,6 @@ function warmScreenDecision() {
     decideScreen({ apiKey, latest: 'Hello', threshold: 1, fetchImpl: net.fetch, timeoutMs: 5000 });
 }
 
-async function streamGeminiAnswer({ apiKey, systemPrompt, messages, signal, onText }) {
-    const stream = await getTextModelClient(apiKey).models.generateContentStream({
-        model: GEMINI_ANSWER_MODEL,
-        contents: toGeminiContents(messages),
-        config: {
-            systemInstruction: systemPrompt,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            maxOutputTokens: ANSWER_MAX_OUTPUT_TOKENS,
-            abortSignal: signal,
-        },
-    });
-    let text = '';
-    for await (const chunk of stream) {
-        if (chunk.text) {
-            text += chunk.text;
-            onText(text);
-        }
-    }
-    return { text };
-}
-
 function markMainAnswer(question) {
     hasMainCard = true;
     mainQuestion = question;
@@ -816,9 +656,8 @@ async function streamLanedAnswer({
     codingTurn = null,
     depth = 'think',
 }) {
-    const apiKey = getApiKey();
-    if (!apiKey || !question.trim()) return;
     const openRouterKey = getOpenRouterApiKey();
+    if (!openRouterKey || !question.trim()) return;
     /** @type {AnswerRequest} */
     const request = { abort: new AbortController(), turnId, codingTurn };
     answerRequests.add(request);
@@ -832,6 +671,7 @@ async function streamLanedAnswer({
     let shown = '';
     let firstTextAt = 0;
 
+    const allowSide = usesTwoPartScreen(currentProfile || getPreferences().selectedProfile || 'interview', { codingMode: Boolean(codingTurn) });
     const split = body => (codingTurn && lane === 'side' ? splitSideUpdate(body) : { answer: body, update: null });
     const show = raw => {
         if (signal.aborted) return;
@@ -839,7 +679,7 @@ async function streamLanedAnswer({
         const header = parseLaneHeader(raw);
         if (header.status === 'pending') return;
         if (!lane) {
-            lane = header.lane === 'none' ? 'none' : fixedLane || resolveLane(header.lane, { hasMainAnswer: hasMainCard });
+            lane = header.lane === 'none' ? 'none' : fixedLane || resolveLane(header.lane, { hasMainAnswer: hasMainCard, allowSide });
             if (lane === 'none') {
                 // Stop the request at once so a remark that needs no answer costs almost nothing.
                 request.abort.abort();
@@ -866,32 +706,35 @@ async function streamLanedAnswer({
         }
     };
 
-    const gemini = ({ signal, onText }) => streamGeminiAnswer({ apiKey, systemPrompt, messages, signal, onText });
+    const runModel =
+        model =>
+        ({ signal, onText }) =>
+            streamOpenRouterAnswer({
+                apiKey: openRouterKey,
+                model,
+                systemPrompt,
+                messages,
+                maxTokens: ANSWER_MAX_OUTPUT_TOKENS,
+                sessionId: answerSessionId,
+                cacheConversation: Boolean(codingTurn),
+                depth,
+                signal,
+                onText,
+            });
     sendToRenderer('update-status', depth === 'think' ? 'Thinking...' : 'Answering...');
     let result = null;
     let failure = null;
     try {
-        result = openRouterKey
-            ? await answerWithFallback({
-                  primary: ({ signal, onText }) =>
-                      streamOpenRouterAnswer({
-                          apiKey: openRouterKey,
-                          model: answerModel,
-                          systemPrompt,
-                          messages,
-                          maxTokens: ANSWER_MAX_OUTPUT_TOKENS,
-                          sessionId: answerSessionId,
-                          cacheConversation: Boolean(codingTurn),
-                          depth,
-                          signal,
-                          onText,
-                      }),
-                  fallback: gemini,
-                  signal,
-                  onText: show,
-                  firstTextTimeoutMs: answerModel.firstTextMs[depth],
-              })
-            : { ...(await gemini({ signal, onText: show })), usedFallback: false };
+        result =
+            answerModel.id !== FALLBACK_ANSWER_MODEL.id
+                ? await answerWithFallback({
+                      primary: runModel(answerModel),
+                      fallback: runModel(FALLBACK_ANSWER_MODEL),
+                      signal,
+                      onText: show,
+                      firstTextTimeoutMs: answerModel.firstTextMs[depth],
+                  })
+                : { ...(await runModel(answerModel)({ signal, onText: show })), usedFallback: false };
     } catch (error) {
         failure = error;
     } finally {
@@ -912,7 +755,6 @@ async function streamLanedAnswer({
     if (signal.aborted) return;
     if (failure || !result?.text.trim()) {
         if (codingTurn) codingSession.removeTurn(codingTurn);
-        else liveAnswerFallbackPending = true;
         console.error('Text answer failed:', failure?.message || 'empty answer');
         sendToRenderer('update-status', `Answer failed: ${failure?.message || 'no text'}`);
         return;
@@ -924,8 +766,10 @@ async function streamLanedAnswer({
     if (changedCard && update) changedCard.complete(formatAnswerForDisplay(update.trim()));
     if (codingTurn) codingTurn.reply = result.text;
     recordConversationTurn(question, (answer || body).trim());
-    if (result.primaryError) console.warn(`OpenRouter answer failed (${result.primaryError.message}); Gemini answered instead`);
-    const model = openRouterKey && !result.usedFallback ? answerModel.id : GEMINI_ANSWER_MODEL;
+    if (result.primaryError) {
+        console.warn(`OpenRouter ${answerModel.id} failed (${result.primaryError.message}); ${FALLBACK_ANSWER_MODEL.id} answered instead`);
+    }
+    const model = !result.usedFallback ? answerModel.id : FALLBACK_ANSWER_MODEL.id;
     const cost = result.cost ? `, $${result.cost.toFixed(4)}` : '';
     console.log(
         `[answer] ${model} ${codingTurn ? 'coding' : currentProfile || 'interview'} ${lane} ${depth}: first text ${firstTextAt - startedAt} ms, done ${Date.now() - startedAt} ms${cost}`
@@ -935,18 +779,30 @@ async function streamLanedAnswer({
 
 /** @param {string} question @param {{turnId?:string, imageJpeg?:string|null, depth?:import('./answerModel').AnswerDepth}} [options] */
 function sendNormalAnswer(question, { turnId = createTurnId('answer'), imageJpeg = null, depth = 'think' } = {}) {
+    const prefs = getPreferences();
+    const profile = currentProfile || prefs.selectedProfile || 'interview';
+    const techInterview = isTechInterviewProfile(profile);
     const records = [...conversationHistory, ...screenAnalysisHistory].sort((a, b) => a.timestamp - b.timestamp);
     const context = buildRelevantContext({ query: question, summary: currentSummary, records }).slice(-ANSWER_CONTEXT_CHARS);
-    const userText = `${context ? `Conversation so far:\n${context}\n\n` : ''}Main question on screen: ${mainQuestion || 'none yet'}\n\nQuestion:\n${question}`;
+    const userText = [
+        context ? `Conversation so far:\n${context}` : '',
+        techInterview ? `Main question on screen: ${mainQuestion || 'none yet'}` : '',
+        `Question:\n${question}`,
+    ]
+        .filter(Boolean)
+        .join('\n\n');
+    const laneInstruction = techInterview ? LANE_INSTRUCTION : SINGLE_SCREEN_LANE_INSTRUCTION;
+    const basePrompt =
+        profile === 'meeting'
+            ? getSystemPrompt('meeting', buildMeetingContextBlock(prefs), false)
+            : currentSystemPrompt || getSystemPrompt(profile, currentCustomPrompt ?? prefs.customPrompt ?? '', false);
+    const systemPrompt = techInterview ? `${basePrompt}\n\n${laneInstruction}\n\n${CODING_ANSWER_INSTRUCTION}` : `${basePrompt}\n\n${laneInstruction}`;
     return streamLanedAnswer({
         question,
         // 📷 marks every answer that was sent a screenshot of the user's screen.
         label: imageJpeg ? `📷 ${question}` : question,
         turnId,
-        systemPrompt:
-            currentProfile === 'meeting'
-                ? `${getSystemPrompt('meeting', buildMeetingContextBlock(getPreferences()), false)}\n\n${LANE_INSTRUCTION}`
-                : `${currentSystemPrompt || 'You are a helpful assistant.'}\n\n${LANE_INSTRUCTION}\n\n${CODING_ANSWER_INSTRUCTION}`,
+        systemPrompt,
         messages: [{ role: 'user', text: userText, imageJpeg }],
         depth,
     });
@@ -1007,7 +863,7 @@ function exitCodingMode() {
  */
 function handleCodingCommand(name, { problemText = '' } = {}) {
     if (!textAnswersEnabled() || !sessionParams) return { success: false, error: 'Coding mode needs a running "Use your API keys" session' };
-    if (!getApiKey()) return { success: false, error: 'No Gemini API key configured' };
+    if (!getOpenRouterApiKey()) return { success: false, error: 'No OpenRouter API key configured' };
     const now = Date.now();
     if (lastCodingCommand.name === name && now - lastCodingCommand.at < CODING_COMMAND_DEBOUNCE_MS) return { success: true, ignored: true };
     lastCodingCommand = { name, at: now };
@@ -1030,55 +886,6 @@ function handleCodingCommand(name, { problemText = '' } = {}) {
 function rememberScreenshot(base64Data) {
     if (base64Data && typeof base64Data === 'string' && base64Data.length > 100) {
         lastScreenshotJpeg = base64Data;
-    }
-}
-
-async function getEnabledTools() {
-    const tools = [
-        {
-            functionDeclarations: [
-                {
-                    name: 'search_meeting',
-                    behavior: 'BLOCKING',
-                    description: 'Search earlier meeting transcripts and screen analyses for facts relevant to a question.',
-                    parameters: {
-                        type: 'OBJECT',
-                        properties: { query: { type: 'STRING', description: 'The fact or topic to find.' } },
-                        required: ['query'],
-                    },
-                },
-            ],
-        },
-    ];
-    const googleSearchEnabled = getPreferences().googleSearchEnabled === true;
-    console.log('Google Search enabled:', googleSearchEnabled);
-
-    if (googleSearchEnabled) {
-        tools.push({ googleSearch: {} });
-        console.log('Added Google Search tool');
-    } else {
-        console.log('Google Search tool disabled');
-    }
-
-    return tools;
-}
-
-async function answerMeetingSearchTools(message, session, connectionGeneration) {
-    const calls = message.toolCall?.functionCalls || [];
-    for (const call of calls) {
-        if (call.name !== 'search_meeting' || !liveConnections.isCurrent(connectionGeneration)) continue;
-        let records = [...conversationHistory, ...screenAnalysisHistory];
-        try {
-            const archived = currentSessionId ? await getArchivedSession(currentSessionId) : null;
-            if (archived) records = [...(archived.conversationHistory || []), ...(archived.screenAnalysisHistory || [])];
-        } catch (error) {
-            console.warn('Meeting search used in-memory history:', error.message);
-        }
-        const output = buildRelevantContext({ query: call.args?.query || '', summary: currentSummary, records });
-        if (!liveConnections.isCurrent(connectionGeneration)) return;
-        session.sendToolResponse({
-            functionResponses: [{ id: call.id, name: call.name, response: { output: output || 'No matching meeting context found.' } }],
-        });
     }
 }
 
@@ -1163,22 +970,6 @@ const VISUAL_TRIGGER_KEYWORDS = [
 function needsVisualContext(transcription) {
     const lower = transcription.toLowerCase();
     return VISUAL_TRIGGER_KEYWORDS.some(kw => lower.includes(kw));
-}
-
-function trimConversationHistoryForGemma(history, maxChars = 42000) {
-    if (!history || history.length === 0) return [];
-    let totalChars = 0;
-    const trimmed = [];
-
-    for (let i = history.length - 1; i >= 0; i--) {
-        const turn = history[i];
-        const turnChars = (turn.content || '').length;
-
-        if (totalChars + turnChars > maxChars) break;
-        totalChars += turnChars;
-        trimmed.unshift(turn);
-    }
-    return trimmed;
 }
 
 function stripThinkingTags(text) {
@@ -1302,164 +1093,6 @@ async function sendToGroq(transcription) {
     }
 }
 
-async function sendToGemma(transcription) {
-    const answer = createAnswerStream('gemma');
-    const apiKey = getApiKey();
-    if (!apiKey) {
-        console.log('No Gemini API key configured');
-        return;
-    }
-
-    if (!transcription || transcription.trim() === '') {
-        console.log('Empty transcription, skipping Gemma');
-        return;
-    }
-
-    console.log('Sending to Gemma:', transcription.substring(0, 100) + '...');
-
-    groqConversationHistory.push({
-        role: 'user',
-        content: transcription.trim(),
-    });
-
-    const trimmedHistory = trimConversationHistoryForGemma(groqConversationHistory, 42000);
-
-    try {
-        const ai = new GoogleGenAI({ apiKey: apiKey });
-
-        const messages = trimmedHistory.map(msg => ({
-            role: msg.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: msg.content }],
-        }));
-
-        const systemPrompt = currentSystemPrompt || 'You are a helpful assistant.';
-        const messagesWithSystem = [
-            { role: 'user', parts: [{ text: systemPrompt }] },
-            { role: 'model', parts: [{ text: 'Understood. I will follow these instructions.' }] },
-            ...messages,
-        ];
-
-        const response = await ai.models.generateContentStream({
-            model: 'gemma-3-27b-it',
-            contents: messagesWithSystem,
-        });
-
-        let fullText = '';
-        let isFirst = true;
-
-        for await (const chunk of response) {
-            const chunkText = chunk.text;
-            if (chunkText) {
-                fullText += chunkText;
-                answer.update(fullText);
-                isFirst = false;
-            }
-        }
-
-        const systemPromptChars = (currentSystemPrompt || 'You are a helpful assistant.').length;
-        const historyChars = trimmedHistory.reduce((sum, msg) => sum + (msg.content || '').length, 0);
-        const inputChars = systemPromptChars + historyChars;
-        const outputChars = fullText.length;
-
-        incrementCharUsage('gemini', 'gemma-3-27b-it', inputChars + outputChars);
-
-        if (fullText.trim()) {
-            answer.complete(fullText.trim());
-            groqConversationHistory.push({
-                role: 'assistant',
-                content: fullText.trim(),
-            });
-
-            if (groqConversationHistory.length > 40) {
-                groqConversationHistory = groqConversationHistory.slice(-40);
-            }
-
-            saveConversationTurn(transcription, fullText);
-        }
-
-        console.log('Gemma response completed');
-        sendToRenderer('update-status', 'Listening...');
-    } catch (error) {
-        console.error('Error calling Gemma API:', error);
-        sendToRenderer('update-status', 'Gemma error: ' + error.message);
-    }
-}
-
-function dispatchTranscription() {
-    if (currentTranscription.trim() === '') return;
-    const text = currentTranscription;
-    currentTranscription = '';
-    console.log('[silence-dispatch] Firing Groq/Gemma after silence timeout');
-    if (hasGroqKey()) {
-        sendToGroq(text);
-    } else {
-        sendToGemma(text);
-    }
-}
-
-function resetTranscriptionSilenceTimer() {
-    clearTranscriptionSilenceTimer();
-    transcriptionSilenceTimer = setTimeout(dispatchTranscription, clientSilenceTimeoutMs());
-}
-
-function clearTranscriptionSilenceTimer() {
-    if (transcriptionSilenceTimer) {
-        clearTimeout(transcriptionSilenceTimer);
-        transcriptionSilenceTimer = null;
-    }
-}
-
-function clearLateTranscriptionTimer() {
-    if (lateTranscriptionTimer) {
-        clearTimeout(lateTranscriptionTimer);
-        lateTranscriptionTimer = null;
-    }
-}
-
-function waitForLateLiveTurn() {
-    awaitingLateTranscript = true;
-    clearLateTranscriptionTimer();
-    lateTranscriptionTimer = setTimeout(() => {
-        lateTranscriptionTimer = null;
-        finalizeLiveConversationTurn();
-    }, LATE_TRANSCRIPT_MS);
-}
-
-// True when this event belongs to a turn the watchdog already finished and nothing new has streamed since.
-function consumeStalledTurnEvent() {
-    if (!stalledTurnPending) return false;
-    stalledTurnPending = false;
-    return !liveOutputText.trim();
-}
-
-function handleLiveTurnComplete() {
-    if (consumeStalledTurnEvent()) return;
-    clearTranscriptionSilenceTimer();
-    if (liveOutputText.trim()) {
-        finalizeLiveConversationTurn();
-    } else {
-        waitForLateLiveTurn();
-    }
-    sendToRenderer('update-status', 'Listening...');
-}
-
-function handleLiveInterrupted() {
-    if (consumeStalledTurnEvent()) return;
-    clearTranscriptionSilenceTimer();
-    clearLateTranscriptionTimer();
-    awaitingLateTranscript = false;
-    const input = currentTranscription.trim();
-    const output = formatLiveAnswerText(liveOutputText);
-    if (output && (!textAnswersEnabled() || liveAnswerFallbackPending)) {
-        if (!liveTurnId) liveTurnId = createTurnId('live');
-        emitAnswer(sendToRenderer, liveTurnId, 'interrupted', output, liveOutputSequence++);
-        saveConversationTurn(input || '(interrupted audio)', output);
-        liveAnswerFallbackPending = false;
-    }
-    resetLiveConversationBuffers();
-    sendToRenderer('update-status', 'Listening...');
-}
-
 function resampleLive24kTo16k(inputBuffer) {
     const combined = Buffer.concat([liveResampleRemainder, inputBuffer]);
     const inputSamples = Math.floor(combined.length / 2);
@@ -1492,36 +1125,6 @@ function enqueueLivePcm(monoPcm, sampleRate, sessionRef, isSynthetic = false) {
     if (!pcm16k.length) return;
     geminiAudioQueue.push({ sequence: geminiAudioSequence++, capturedAt: Date.now(), pcm: pcm16k });
     drainGeminiQueue(sessionRef);
-}
-
-function sendImageToGeminiLive(session, data, prompt) {
-    if (!session) {
-        return { success: false, error: 'No active Gemini Live session' };
-    }
-    pendingLiveImage = { data, prompt: prompt || '' };
-    const result = flushPendingLiveImage(session);
-    if (result && result.success === false) {
-        return result;
-    }
-    return { success: true, model: GEMINI_LIVE_MODEL };
-}
-
-function flushPendingLiveImage(session) {
-    if (liveImageSendInFlight || !pendingLiveImage || !session) return;
-    liveImageSendInFlight = true;
-    const { data, prompt } = pendingLiveImage;
-    pendingLiveImage = null;
-    try {
-        return sendForcedLiveScreenTurn(session, data, prompt);
-    } catch (error) {
-        console.error('Failed to send screenshot to Gemini Live:', error);
-        return { success: false, error: error.message };
-    } finally {
-        liveImageSendInFlight = false;
-        if (pendingLiveImage) {
-            flushPendingLiveImage(session);
-        }
-    }
 }
 
 function createWavBuffer(pcmBuffer, sampleRate = 24000) {
@@ -1674,6 +1277,13 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         return false;
     }
 
+    const openRouterKey = String(apiKey || getOpenRouterApiKey() || '').trim();
+    if (!openRouterKey) {
+        console.error('Failed to initialize realtime session: missing OpenRouter API key');
+        sendToRenderer('update-status', 'Error: OpenRouter API key is required');
+        return null;
+    }
+
     isInitializingSession = true;
     isUserClosing = false;
     const connectionGeneration = liveConnections.begin();
@@ -1682,22 +1292,20 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         sendToRenderer('session-initializing', true);
     }
 
+    const prefs = getPreferences();
+    const transcriptionModel = transcriptionModelById(prefs.transcriptionModel);
+    activeTranscriptionModelId = transcriptionModel.id;
+
     // Store params for reconnection
     if (!isReconnect) {
-        sessionParams = { apiKey, customPrompt, profile, language };
+        sessionParams = { apiKey: openRouterKey, customPrompt, profile, language };
         reconnectAttempts = 0;
-        sessionResumptionHandle = null;
+        realtimeCostUsd = 0;
         liveResampleRemainder = Buffer.alloc(0);
-        pendingLiveImage = null;
     }
 
-    // Get enabled tools first to determine Google Search status
-    const enabledTools = await getEnabledTools();
-    const googleSearchEnabled = enabledTools.some(tool => tool.googleSearch);
-
-    // Live only transcribes and re-bills its prompt every turn, so the meeting context goes to the answer model only.
-    const systemPrompt = getSystemPrompt(profile, profile === 'meeting' ? '' : customPrompt, googleSearchEnabled);
-    currentSystemPrompt = systemPrompt; // Store for Groq
+    const systemPrompt = getSystemPrompt(profile, profile === 'meeting' ? '' : customPrompt, false);
+    currentSystemPrompt = systemPrompt;
 
     // Initialize new conversation session only on first connect
     if (!isReconnect) {
@@ -1705,64 +1313,37 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     }
 
     try {
-        console.log(`Connecting Gemini Live: ${GEMINI_LIVE_MODEL}`);
-        liveSession = await connectGeminiLive({
-            apiKey,
-            model: GEMINI_LIVE_MODEL,
+        console.log(`Connecting OpenRouter Realtime: ${transcriptionModel.id}`);
+        liveSession = await connectOpenRouterRealtime({
+            apiKey: openRouterKey,
+            modelId: transcriptionModel.id,
+            language,
+            vadPreset: prefs.vadPreset,
             callbacks: {
                 onopen: function () {
                     if (!liveConnections.isCurrent(connectionGeneration)) return;
                     sendToRenderer('update-status', 'Live session connected');
                 },
-                onmessage: function (message) {
+                onTranscript: function (text) {
                     if (!liveConnections.isCurrent(connectionGeneration)) return;
-                    if (message.sessionResumptionUpdate?.resumable && message.sessionResumptionUpdate.newHandle) {
-                        sessionResumptionHandle = message.sessionResumptionUpdate.newHandle;
-                    }
-                    if (message.sessionResumptionUpdate && message.sessionResumptionUpdate.resumable === false && sessionResumptionHandle) {
-                        console.warn('Gemini rejected session resumption; reconnecting once with bounded saved context');
-                        sessionResumptionHandle = null;
-                        liveSession?.close();
-                        return;
-                    }
-
-                    answerMeetingSearchTools(message, liveSession, connectionGeneration).catch(error =>
-                        console.warn('Meeting search tool failed:', error.message)
-                    );
-
-                    if (message.goAway && !isUserClosing) {
-                        console.log('Live GoAway received, reconnecting with resumption handle');
-                        reconnectAttempts = 0;
-                        attemptReconnect({ immediate: true }).then(success => {
-                            if (success) liveSession?.close();
-                        });
-                        return;
-                    }
-
-                    if (isLiveServerInterrupt(message)) {
-                        handleLiveInterrupted();
-                        return;
-                    }
-
-                    if (ingestLiveInputTranscription(message)) scheduleAnswerForVoiceTurn();
-                    ingestLiveOutputTranscription(message);
-
-                    if (message.serverContent?.turnComplete) {
-                        handleLiveTurnComplete();
-                    }
+                    handleRealtimeTranscript(text);
+                },
+                onCost: function (costUsd) {
+                    if (!liveConnections.isCurrent(connectionGeneration)) return;
+                    realtimeCostUsd = costUsd;
                 },
                 onerror: function (e) {
                     if (!liveConnections.isCurrent(connectionGeneration)) return;
-                    console.log('Session error:', e.message);
+                    console.log('Realtime session error:', e.message);
                     sendToRenderer('update-status', 'Error: ' + e.message);
                 },
                 onclose: function (e) {
                     if (!liveConnections.isCurrent(connectionGeneration)) return;
-                    console.log('Session closed:', e.reason);
+                    console.log('Realtime session closed:', e.code, e.reason);
 
-                    if (isFatalConnectionClose(e)) {
+                    if (isFatalRealtimeClose(e)) {
                         sessionParams = null;
-                        sendToRenderer('update-status', `Gemini configuration error: ${e.reason || 'authentication failed'}`);
+                        sendToRenderer('update-status', `OpenRouter Realtime error: ${e.reason || e.code || 'authentication failed'}`);
                         return;
                     }
 
@@ -1773,21 +1354,19 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         return;
                     }
 
-                    // Attempt reconnection
+                    // Attempt reconnection (reconnect immediately on planned 30-min session cap / reservation rollover)
                     if (sessionParams) {
-                        attemptReconnect();
+                        const immediate = e.reason === 'max_session_duration' || e.reason === 'reservation_expired';
+                        if (immediate) {
+                            reconnectAttempts = 0;
+                            reconnectStartedAt = 0;
+                        }
+                        attemptReconnect({ immediate });
                     } else {
                         sendToRenderer('update-status', 'Session closed');
                     }
                 },
             },
-            config: buildGeminiLiveSessionConfig({
-                language,
-                vadPreset: getPreferences().vadPreset,
-                tools: enabledTools,
-                systemPrompt,
-                sessionResumptionHandle,
-            }),
         });
 
         if (!liveConnections.isCurrent(connectionGeneration)) {
@@ -1801,7 +1380,8 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         }
         return liveSession;
     } catch (error) {
-        console.error('Failed to initialize Gemini session:', error);
+        console.error('Failed to initialize OpenRouter Realtime session:', error);
+        sendToRenderer('update-status', `Error: ${error.message}`);
         isInitializingSession = false;
         if (!isReconnect) {
             sendToRenderer('session-initializing', false);
@@ -1844,23 +1424,10 @@ async function attemptReconnect(options = {}) {
 
         if (session && global.geminiSessionRef) {
             global.geminiSessionRef.current = session;
-
-            if (!sessionResumptionHandle) {
-                const contextMessage = buildContextMessage();
-                if (contextMessage) {
-                    try {
-                        console.log('Restoring conversation context...');
-                        session.sendRealtimeInput({ text: contextMessage });
-                    } catch (contextError) {
-                        console.error('Failed to restore context:', contextError);
-                    }
-                }
-            }
-
             reconnectAttempts = 0;
             reconnectStartedAt = 0;
             sendToRenderer('update-status', 'Reconnected! Listening...');
-            console.log('Session reconnected successfully');
+            console.log('Realtime session reconnected successfully');
             reconnectInFlight = false;
             return true;
         }
@@ -2048,7 +1615,7 @@ async function drainGeminiQueue(geminiSessionRef) {
             if (!congestionStartedAt) congestionStartedAt = Date.now();
             geminiSendLock = false;
             if (Date.now() - congestionStartedAt > 2000) {
-                console.warn('Gemini Live congestion exceeded the audio budget; reconnecting');
+                console.warn('OpenRouter Realtime congestion exceeded the audio budget; reconnecting');
                 session.close();
                 congestionStartedAt = 0;
                 return;
@@ -2063,26 +1630,19 @@ async function drainGeminiQueue(geminiSessionRef) {
         }
         congestionStartedAt = 0;
         const frame = geminiAudioQueue.shift();
-        await sendAudioToGemini(frame.pcm.toString('base64'), geminiSessionRef);
+        await sendAudioToGemini(frame.pcm, geminiSessionRef);
     }
     geminiSendLock = false;
-    if (geminiSessionRef.current && pendingLiveImage) {
-        flushPendingLiveImage(geminiSessionRef.current);
-    }
 }
 
-async function sendAudioToGemini(base64Data, geminiSessionRef) {
+async function sendAudioToGemini(pcmOrBase64, geminiSessionRef) {
     if (!geminiSessionRef.current) return;
 
     try {
-        geminiSessionRef.current.sendRealtimeInput({
-            audio: {
-                data: base64Data,
-                mimeType: 'audio/pcm;rate=16000',
-            },
-        });
+        const pcm = Buffer.isBuffer(pcmOrBase64) ? pcmOrBase64 : Buffer.from(pcmOrBase64, 'base64');
+        geminiSessionRef.current.sendPcm16k(pcm);
     } catch (error) {
-        console.error('Error sending audio to Gemini:', error);
+        console.error('Error sending audio to OpenRouter Realtime:', error);
     }
 }
 
@@ -2178,19 +1738,21 @@ async function sendImageToGroqLlama4(base64Data, prompt) {
 }
 
 async function sendImageToGeminiHttp(base64Data, request) {
-    const apiKey = getApiKey();
-    if (!apiKey) {
-        return { success: false, error: 'No API key configured' };
+    const openRouterKey = getOpenRouterApiKey();
+    if (!openRouterKey) {
+        return { success: false, error: 'No OpenRouter API key configured' };
     }
 
-    const answer = createAnswerStream('screen-gemini', { label: 'Analyze Screen' });
+    const answer = createAnswerStream('screen-openrouter', { label: 'Analyze Screen' });
+    const prefs = getPreferences();
+    const profile = currentProfile || prefs.selectedProfile || 'interview';
+    const customPrompt = profile === 'meeting' ? buildMeetingContextBlock(prefs) : (currentCustomPrompt ?? prefs.customPrompt ?? '');
     const records = [...conversationHistory, ...screenAnalysisHistory].sort((a, b) => a.timestamp - b.timestamp);
     const context = buildRelevantContext({ query: request, summary: currentSummary, records });
-    const screenRequest = buildScreenAnalysisRequest({ data: base64Data, request, context });
+    const screenRequest = buildScreenAnalysisRequest({ data: base64Data, request, context, profile, customPrompt });
     const userText = screenRequest.contents[0].parts.find(part => part.text)?.text || '';
     const messages = [{ role: 'user', text: userText, imageJpeg: base64Data }];
     const systemPrompt = screenRequest.config.systemInstruction;
-    const openRouterKey = getOpenRouterApiKey();
     const abort = new AbortController();
 
     let fullText = '';
@@ -2199,29 +1761,31 @@ async function sendImageToGeminiHttp(base64Data, request) {
         fullText = text;
         answer.update(text);
     };
-    const gemini = ({ signal, onText }) => streamGeminiAnswer({ apiKey, systemPrompt, messages, signal, onText });
+    const runModel =
+        model =>
+        ({ signal, onText }) =>
+            streamOpenRouterAnswer({
+                apiKey: openRouterKey,
+                model,
+                systemPrompt,
+                messages,
+                maxTokens: ANSWER_MAX_OUTPUT_TOKENS,
+                signal,
+                onText,
+            });
 
     try {
-        const asked = openRouterKey ? answerModel.id : GEMINI_ANSWER_MODEL;
-        console.log(`Sending image to ${asked} (streaming)...`);
-        const result = openRouterKey
-            ? await answerWithFallback({
-                  primary: ({ signal, onText }) =>
-                      streamOpenRouterAnswer({
-                          apiKey: openRouterKey,
-                          model: answerModel,
-                          systemPrompt,
-                          messages,
-                          maxTokens: ANSWER_MAX_OUTPUT_TOKENS,
-                          signal,
-                          onText,
-                      }),
-                  fallback: gemini,
-                  signal: abort.signal,
-                  onText: show,
-                  firstTextTimeoutMs: answerModel.firstTextMs.think,
-              })
-            : { ...(await gemini({ signal: abort.signal, onText: show })), usedFallback: false };
+        console.log(`Sending image to ${answerModel.id} (streaming)...`);
+        const result =
+            answerModel.id !== FALLBACK_ANSWER_MODEL.id
+                ? await answerWithFallback({
+                      primary: runModel(answerModel),
+                      fallback: runModel(FALLBACK_ANSWER_MODEL),
+                      signal: abort.signal,
+                      onText: show,
+                      firstTextTimeoutMs: answerModel.firstTextMs.think,
+                  })
+                : { ...(await runModel(answerModel)({ signal: abort.signal, onText: show })), usedFallback: false };
 
         const text = String(result.text || fullText).trim();
         if (!text) {
@@ -2238,8 +1802,10 @@ async function sendImageToGeminiHttp(base64Data, request) {
             groqConversationHistory = groqConversationHistory.slice(-20);
         }
 
-        if (result.primaryError) console.warn(`OpenRouter screen analysis failed (${result.primaryError.message}); Gemini answered instead`);
-        const model = openRouterKey && !result.usedFallback ? answerModel.id : GEMINI_ANSWER_MODEL;
+        if (result.primaryError) {
+            console.warn(`OpenRouter ${answerModel.id} screen analysis failed (${result.primaryError.message}); ${FALLBACK_ANSWER_MODEL.id} answered instead`);
+        }
+        const model = !result.usedFallback ? answerModel.id : FALLBACK_ANSWER_MODEL.id;
         console.log(`Image response completed from ${model}`);
         saveScreenAnalysis(request || 'Analyze Screen', text, model);
 
@@ -2307,7 +1873,6 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         currentProviderMode = 'byok';
         warmScreenDecision();
 
-        // Gemini Live 3.8 conversational path (STT + overlay answer in one session)
         const session = await initializeGeminiSession(apiKey, customPrompt, profile, language);
         if (session) {
             geminiSessionRef.current = session;
@@ -2439,8 +2004,8 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
             const analyzePath = chooseAnalyzeScreenPath({
                 providerMode: currentProviderMode,
-                hasApiKey: Boolean(getApiKey()),
-                hasLiveSession: Boolean(geminiSessionRef.current),
+                hasApiKey: Boolean(getOpenRouterApiKey()),
+                hasLiveSession: false,
                 hasGroq: canUseGroqFallback(),
             });
 
@@ -2459,30 +2024,10 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
             if (analyzePath === 'http') {
                 const result = await sendImageToGeminiHttp(data, prompt);
-                const session = geminiSessionRef.current;
                 if (result.success && result.text?.trim()) {
-                    // Send once: Live gets the screen as context for voice follow-ups but is not asked to answer it.
-                    if (session && typeof session.sendClientContent === 'function') {
-                        try {
-                            session.sendClientContent(buildLiveScreenContextContent(data, result.text));
-                        } catch (error) {
-                            console.warn('Could not share screen context with Live:', error.message);
-                        }
-                    }
                     return result;
                 }
-                if (session) {
-                    const liveResult = sendImageToGeminiLive(session, data, liveScreenPrompt());
-                    if (liveResult.success) {
-                        return liveResult;
-                    }
-                    pendingTypedQuestion = null;
-                }
                 return result.success === false ? result : { success: false, error: 'Screen analysis returned no text' };
-            }
-
-            if (analyzePath === 'live') {
-                return sendImageToGeminiLive(geminiSessionRef.current, data, liveScreenPrompt());
             }
 
             if (analyzePath === 'groq') {
@@ -2492,7 +2037,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 );
             }
 
-            return { success: false, error: 'No active Gemini session' };
+            return { success: false, error: 'No OpenRouter API key configured' };
         } catch (error) {
             console.error('Error sending image:', error);
             return { success: false, error: error.message };
@@ -2540,7 +2085,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             }
         }
 
-        if (!getApiKey()) return { success: false, error: 'No Gemini API key configured' };
+        if (!getOpenRouterApiKey()) return { success: false, error: 'No OpenRouter API key configured' };
         // A typed question is a new topic, so later speech must not merge into an earlier spoken question.
         lastVoiceQuestion = null;
         const newProblem = userText.match(NEW_PROBLEM_WORDS);
@@ -2592,13 +2137,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     ipcMain.handle('close-session', async event => {
         try {
             stopMacOSAudioCapture();
-            if (liveOutputText.trim() && (!textAnswersEnabled() || liveAnswerFallbackPending)) {
-                if (!liveTurnId) liveTurnId = createTurnId('live');
-                emitAnswer(sendToRenderer, liveTurnId, 'interrupted', formatLiveAnswerText(liveOutputText), liveOutputSequence++);
-                saveConversationTurn(currentTranscription.trim() || '(interrupted audio)', formatLiveAnswerText(liveOutputText));
-            }
             if (currentSessionId) await flushSessionArchive(currentSessionId);
-            liveTurnWatchdog.stop();
             cancelTextAnswers();
             resetLiveConversationBuffers();
 
@@ -2619,10 +2158,6 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             sessionParams = null;
             reconnectStartedAt = 0;
             reconnectInFlight = false;
-            sessionResumptionHandle = null;
-            pendingLiveImage = null;
-            clearTranscriptionSilenceTimer();
-            clearLateTranscriptionTimer();
             resetWhisperVadState();
 
             // Cleanup session
@@ -2659,23 +2194,13 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     });
 
     ipcMain.handle('update-google-search-setting', async (event, enabled) => {
-        try {
-            console.log('Google Search setting updated to:', enabled);
-            if (sessionParams && global.geminiSessionRef?.current) {
-                sessionResumptionHandle = null;
-                global.geminiSessionRef.current.close();
-            }
-            return { success: true };
-        } catch (error) {
-            console.error('Error updating Google Search setting:', error);
-            return { success: false, error: error.message };
-        }
+        console.log('Google Search setting updated to:', enabled);
+        return { success: true };
     });
 }
 
 module.exports = {
     initializeGeminiSession,
-    getEnabledTools,
     getStoredSetting,
     sendToRenderer,
     initializeNewSession,
@@ -2689,5 +2214,4 @@ module.exports = {
     sendImageToGeminiHttp,
     setupGeminiIpcHandlers,
     handleCodingCommand,
-    formatSpeakerResults,
 };

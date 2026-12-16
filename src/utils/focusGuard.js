@@ -9,7 +9,10 @@ let state = createFocusGuardState();
 let cachedBounds = null;
 let heldMousePress = null;
 let dragAnchor = null;
+let resizeAnchor = null;
 let markAltChordUsed = () => {};
+let onResizeMove = () => {};
+let onResizeEnd = () => {};
 let ipcRegistered = false;
 
 function loadNativeTap() {
@@ -57,7 +60,7 @@ function dispatch(action) {
         nativeTap.setKeyCapture(effects.tapCaptureKeys);
         nativeTap.setCopyCapture(effects.tapCaptureCopy);
     }
-    if (!effects.tapCaptureMouse) heldMousePress = dragAnchor = null;
+    if (!effects.tapCaptureMouse) heldMousePress = dragAnchor = resizeAnchor = null;
 }
 
 function setFocusGuardClickThrough(enabled) {
@@ -120,6 +123,17 @@ function forwardKey(win, ev) {
     contents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
 }
 
+function startFocusGuardResize(edge) {
+    if (!tapRunning || !heldMousePress || !edge) return false;
+    dragAnchor = null;
+    resizeAnchor = { ...heldMousePress, edge: String(edge) };
+    return true;
+}
+
+function isFocusGuardResizing() {
+    return Boolean(resizeAnchor);
+}
+
 function moveWindowWithDrag(win, ev) {
     win.setPosition(
         Math.round(dragAnchor.bounds.x + ev.screenX - dragAnchor.cursor.x),
@@ -141,12 +155,24 @@ function handleTapEvent(ev) {
         syncFocusGuardBounds();
         heldMousePress = { cursor: { x: ev.screenX, y: ev.screenY }, bounds: cachedBounds };
     }
+    if (resizeAnchor && ev.type === 'mouseMove') {
+        onResizeMove(win, resizeAnchor.bounds, resizeAnchor.edge, ev.screenX - resizeAnchor.cursor.x, ev.screenY - resizeAnchor.cursor.y);
+        return;
+    }
     if (dragAnchor && ev.type === 'mouseMove') {
         moveWindowWithDrag(win, ev);
         return;
     }
+    if (resizeAnchor && ev.type === 'mouseUp') {
+        onResizeMove(win, resizeAnchor.bounds, resizeAnchor.edge, ev.screenX - resizeAnchor.cursor.x, ev.screenY - resizeAnchor.cursor.y);
+        resizeAnchor = null;
+        heldMousePress = null;
+        onResizeEnd(win);
+        forwardMouse(win, ev);
+        return;
+    }
     if (dragAnchor && ev.type === 'mouseUp') moveWindowWithDrag(win, ev);
-    if (ev.type === 'mouseUp') heldMousePress = dragAnchor = null;
+    if (ev.type === 'mouseUp') heldMousePress = dragAnchor = resizeAnchor = null;
     forwardMouse(win, ev);
 }
 
@@ -176,7 +202,7 @@ function startFocusGuard() {
 }
 
 function stopFocusGuard() {
-    heldMousePress = dragAnchor = null;
+    heldMousePress = dragAnchor = resizeAnchor = null;
     if (!tapRunning) return;
     tapRunning = false;
     try {
@@ -211,7 +237,7 @@ function registerIpc() {
     });
     // -webkit-app-region: drag needs real mouse events, so drag regions move the window from here.
     ipcMain.on('focus-guard:drag-start', event => {
-        if (fromOverlay(event) && heldMousePress) dragAnchor = heldMousePress;
+        if (fromOverlay(event) && heldMousePress && !resizeAnchor) dragAnchor = heldMousePress;
     });
     ipcMain.on('focus-guard:drag-end', event => {
         if (fromOverlay(event)) dragAnchor = null;
@@ -220,14 +246,16 @@ function registerIpc() {
 
 /**
  * @param {Electron.BrowserWindow} win
- * @param {{ markAltChordUsed?: () => void }} [options]
+ * @param {{ markAltChordUsed?: () => void, onResizeMove?: (win: Electron.BrowserWindow, startBounds: {x:number, y:number, width:number, height:number}, edge: string, dx: number, dy: number) => void, onResizeEnd?: (win: Electron.BrowserWindow) => void }} [options]
  */
 function attachFocusGuard(win, options = {}) {
     mainWindow = win;
     markAltChordUsed = options.markAltChordUsed || (() => {});
+    onResizeMove = options.onResizeMove || (() => {});
+    onResizeEnd = options.onResizeEnd || (() => {});
     state = createFocusGuardState();
     cachedBounds = win.getBounds();
-    heldMousePress = dragAnchor = null;
+    heldMousePress = dragAnchor = resizeAnchor = null;
     dispatch({ type: 'WINDOW_VISIBILITY', visible: win.isVisible() });
     const visibility = visible => () => {
         dispatch({ type: 'WINDOW_VISIBILITY', visible: visible ?? (win.isVisible() && !win.isMinimized()) });
@@ -253,9 +281,11 @@ function attachFocusGuard(win, options = {}) {
 module.exports = {
     attachFocusGuard,
     canStartFocusGuardOnLaunch,
+    isFocusGuardResizing,
     isFocusGuardSupported,
     setFocusGuardClickThrough,
     startFocusGuard,
+    startFocusGuardResize,
     stopFocusGuard,
     syncFocusGuardBounds,
 };

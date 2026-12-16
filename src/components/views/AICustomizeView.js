@@ -114,6 +114,13 @@ export class AICustomizeView extends LitElement {
                                 <select class="control" .value=${this.selectedProfile} @change=${this._handleProfileChange}>
                                     ${profiles.map(profile => html`<option value=${profile.value} ?selected=${profile.value === this.selectedProfile}>${profile.label}</option>`)}
                                 </select>
+                                <div class="form-help">
+                                    ${
+                                        window.require?.('./utils/profileModes').isTechInterviewProfile(this.selectedProfile)
+                                            ? 'Tech interview mode: uses the two-part screen (Main / Follow-ups and side-by-side code).'
+                                            : 'Single-screen mode: answers stay in one column without Follow-ups or side-by-side code.'
+                                    }
+                                </div>
                             </div>
                             ${
                                 ['coding', 'lld', 'hld'].includes(this.selectedProfile)

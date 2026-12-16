@@ -1,7 +1,16 @@
-// In BYOK mode Gemini Live only listens. When an OpenRouter key is saved, the model picked on the start
-// screen writes the answers through OpenRouter; otherwise, or when that request fails before any text
-// arrives, Gemini Flash answers.
+// In BYOK mode OpenRouter Realtime listens and transcribes, and the model picked on the start screen
+// writes every answer through OpenRouter (falling back to Gemini 3.8 Flash on OpenRouter if the primary
+// model fails or times out before showing any text).
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const SUMMARY_MODEL_ID = 'google/gemini-3.1-flash-lite';
+/** @type {AnswerModel} */
+const FALLBACK_ANSWER_MODEL = {
+    id: 'google/gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash (fallback)',
+    provider: '',
+    reasoning: { quick: { effort: 'low' }, think: { effort: 'low' } },
+    firstTextMs: { quick: 15000, think: 20000 },
+};
 // The start screen lists these. Each provider keeps its own prompt cache, so a model goes to its maker's
 // servers first, and the other providers OpenRouter has for it serve only as fallbacks.
 // Jev picks a depth per question (screenDecision.js): 'quick' for small talk and follow-ups, 'think' for a
@@ -143,7 +152,7 @@ function buildOpenRouterAnswerRequest({ model, systemPrompt, messages, maxTokens
         max_tokens: maxTokens + (reasoning.effort === 'high' ? HIGH_EFFORT_EXTRA_TOKENS : 0),
         reasoning: { ...reasoning, exclude: true },
         usage: { include: true },
-        provider: { order: [model.provider] },
+        ...(model.provider ? { provider: { order: [model.provider] } } : {}),
         ...(sessionId ? { session_id: sessionId } : {}),
         // A one-question answer caches only the system prompt: its question part changes every time, so on
         // OpenAI it is billed as plain input instead of a 1.25x cache write. A coding round caches the whole
@@ -154,25 +163,6 @@ function buildOpenRouterAnswerRequest({ model, systemPrompt, messages, maxTokens
             ...messages.map((message, index) => ({ role: message.role, content: openRouterContent(message, markNewest && index === last) })),
         ],
     };
-}
-
-/**
- * Gemini takes 'model' for assistant turns and wants consecutive turns of the same role merged.
- * @param {ChatMessage[]} messages
- */
-function toGeminiContents(messages) {
-    /** @type {{role: 'user'|'model', parts: object[]}[]} */
-    const contents = [];
-    for (const message of messages) {
-        const role = message.role === 'assistant' ? 'model' : 'user';
-        const parts = [];
-        if (message.imageJpeg) parts.push({ inlineData: { mimeType: 'image/jpeg', data: message.imageJpeg } });
-        parts.push({ text: message.text });
-        const last = contents[contents.length - 1];
-        if (last && last.role === role) last.parts.push(...parts);
-        else contents.push({ role, parts });
-    }
-    return contents;
 }
 
 /**
@@ -274,12 +264,14 @@ async function answerWithFallback({ primary, fallback, signal, onText, firstText
 }
 
 module.exports = {
+    OPENROUTER_URL,
+    SUMMARY_MODEL_ID,
+    FALLBACK_ANSWER_MODEL,
     ANSWER_MODELS,
     THINKING_EFFORTS,
     thinkingEffortById,
     answerModelById,
     buildOpenRouterAnswerRequest,
-    toGeminiContents,
     createSseParser,
     streamOpenRouterAnswer,
     answerWithFallback,

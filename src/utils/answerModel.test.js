@@ -2,9 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
     ANSWER_MODELS,
+    FALLBACK_ANSWER_MODEL,
     answerModelById,
     buildOpenRouterAnswerRequest,
-    toGeminiContents,
     createSseParser,
     streamOpenRouterAnswer,
     answerWithFallback,
@@ -194,22 +194,17 @@ test('a saved model that no longer exists falls back to the first model', () => 
     assert.equal(answerModelById(undefined).id, ANSWER_MODELS[0].id);
 });
 
-test('the Gemini fallback gets the same conversation, with assistant turns as model turns', () => {
-    const contents = toGeminiContents([
-        { role: 'user', text: 'NEW PROBLEM', imageJpeg: 'AAAA' },
-        // A turn whose reply never arrived leaves two user turns in a row.
-        { role: 'user', text: 'they said: what about duplicates?' },
-        { role: 'assistant', text: 'LANE: SIDE\nThey stay.' },
-        { role: 'user', text: 'command: next step' },
-    ]);
-    assert.deepEqual(contents, [
-        {
-            role: 'user',
-            parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'AAAA' } }, { text: 'NEW PROBLEM' }, { text: 'they said: what about duplicates?' }],
-        },
-        { role: 'model', parts: [{ text: 'LANE: SIDE\nThey stay.' }] },
-        { role: 'user', parts: [{ text: 'command: next step' }] },
-    ]);
+test('the OpenRouter fallback model omits provider pinning so OpenRouter routes across healthy providers', () => {
+    const request = buildOpenRouterAnswerRequest({
+        model: FALLBACK_ANSWER_MODEL,
+        systemPrompt: 'system',
+        messages: [{ role: 'user', text: 'What is a B-tree?' }],
+        maxTokens: 2048,
+        depth: 'quick',
+    });
+    assert.equal(request.model, 'google/gemini-3.8-flash');
+    assert.equal(request.provider, undefined);
+    assert.deepEqual(request.reasoning, { effort: 'low', exclude: true });
 });
 
 test('Gemini answers when Astra fails before showing any text', async () => {

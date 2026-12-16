@@ -30,6 +30,7 @@ export class AssistantView extends LitElement {
             line-height: var(--line-height);
             background: var(--bg-app);
             padding: var(--space-sm) var(--space-md);
+            margin-right: 6px;
             scroll-behavior: auto;
             user-select: text;
             cursor: text;
@@ -101,8 +102,8 @@ export class AssistantView extends LitElement {
 
         .jump-latest {
             position: absolute;
-            right: calc(var(--space-md) + 96px);
-            bottom: var(--space-md);
+            right: 116px;
+            bottom: 20px;
             z-index: 2;
             border: 1px solid var(--border);
             background: var(--bg-elevated);
@@ -363,8 +364,8 @@ export class AssistantView extends LitElement {
         .analyze-btn,
         .type-btn {
             position: absolute;
-            right: var(--space-md);
-            bottom: var(--space-md);
+            right: 20px;
+            bottom: 20px;
             z-index: 3;
             background: var(--bg-elevated);
             border: 1px solid var(--border);
@@ -385,7 +386,7 @@ export class AssistantView extends LitElement {
         }
 
         .type-btn {
-            right: calc(var(--space-md) + 48px);
+            right: 68px;
         }
 
         .type-btn[hidden] {
@@ -431,6 +432,7 @@ export class AssistantView extends LitElement {
         screen: { type: String },
         currentResponseIndex: { type: Number },
         selectedProfile: { type: String },
+        codingMode: { type: Boolean },
         onSendText: { type: Function },
         shouldAnimateResponse: { type: Boolean },
         isAnalyzing: { type: Boolean, state: true },
@@ -447,6 +449,7 @@ export class AssistantView extends LitElement {
         this.screen = 'main';
         this.currentResponseIndex = -1;
         this.selectedProfile = 'interview';
+        this.codingMode = false;
         this.onSendText = () => {};
         this._inputOpen = false;
         this.isAnalyzing = false;
@@ -899,11 +902,7 @@ export class AssistantView extends LitElement {
 
     updated(changedProperties) {
         super.updated(changedProperties);
-        if (['responses', 'labels', 'screen', 'currentResponseIndex'].some(name => changedProperties.has(name))) {
-            this._syncTranscript();
-        }
-
-        if (changedProperties.has('selectedProfile') && this.responses.length === 0) {
+        if (['responses', 'labels', 'screen', 'currentResponseIndex', 'selectedProfile', 'codingMode'].some(name => changedProperties.has(name))) {
             this._syncTranscript();
         }
 
@@ -951,14 +950,17 @@ export class AssistantView extends LitElement {
         if (labelNode && labelNode.textContent !== label) labelNode.textContent = label;
         const body = card.querySelector('.answer-body');
         if (!body) return;
-        if (this._renderedContent.get(card) === content) return;
+        const { usesTwoPartScreen } = window.require('./utils/profileModes');
+        const allowSplit = usesTwoPartScreen(this.selectedProfile, { codingMode: this.codingMode });
+        const renderKey = `${allowSplit ? '1' : '0'}:${content}`;
+        if (this._renderedContent.get(card) === renderKey) return;
         const { splitCodeColumn } = window.require('./utils/answerFormatting');
-        const { left, right } = splitCodeColumn(content);
+        const { left, right } = allowSplit ? splitCodeColumn(content) : { left: content, right: '' };
         body.classList.toggle('split', Boolean(right));
         body.innerHTML = right
             ? `<div class="answer-col">${this.renderMarkdown(left)}</div><div class="answer-col code">${this.renderMarkdown(right)}</div>`
             : this.renderMarkdown(content);
-        this._renderedContent.set(card, content);
+        this._renderedContent.set(card, renderKey);
     }
 
     _updateFocusedCard() {

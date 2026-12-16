@@ -5,9 +5,11 @@ const { markAltChordUsed, startOptionTapMonitor, stopOptionTapMonitor } = requir
 const {
     attachFocusGuard,
     canStartFocusGuardOnLaunch,
+    isFocusGuardResizing,
     isFocusGuardSupported,
     setFocusGuardClickThrough,
     startFocusGuard,
+    startFocusGuardResize,
     syncFocusGuardBounds,
 } = require('./focusGuard');
 const { handleCodingCommand } = require('./gemini');
@@ -20,16 +22,17 @@ const {
     getOverlayBackgroundColor,
     shouldShowWindowOnCreate,
 } = require('./overlayVisibility');
-const { clampBoundsToWorkArea, resizeBounds } = require('./windowBounds');
+const { MIN_WIDTH, MIN_HEIGHT, APP_MIN_WIDTH, APP_MIN_HEIGHT, clampBoundsToWorkArea, resizeBoundsInWorkArea } = require('./windowBounds');
 
 let mouseEventsIgnored = false;
 let stealthHidden = false;
 let lastVisibilityToggleAt = 0;
 let windowIpcContext = null;
-// The live overlay remembers its own size and place: 'live' for normal answers, 'coding' in coding mode,
-// null while the full app window shows. Saved in preferences as overlayBounds.
-let overlayMode = null;
+// Each window layout remembers its own size and place in preferences.overlayBounds:
+// 'app' for the full app views, 'live' for normal overlay answers, 'coding' in coding mode.
+let overlayMode = 'app';
 let resizeStart = null;
+let preMaximizeBounds = null;
 let saveBoundsTimer = null;
 let windowIpcRegistered = false;
 
@@ -101,8 +104,12 @@ function setWindowFrame(mainWindow, width, height, x, y) {
     if (!wasResizable) {
         mainWindow.setResizable(true);
     }
-    mainWindow.setSize(width, height);
-    mainWindow.setPosition(x, y);
+    mainWindow.setBounds({
+        x: Math.round(x),
+        y: Math.round(y),
+        width: Math.round(width),
+        height: Math.round(height),
+    });
     if (!wasResizable) {
         mainWindow.setResizable(false);
     }
@@ -144,7 +151,12 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     const isWin = process.platform === 'win32';
     const windowWidth = 1100;
     const windowHeight = 800;
-    const startBounds = getTopCenteredBounds(windowWidth, windowHeight);
+    overlayMode = 'app';
+    preMaximizeBounds = null;
+    const savedApp = savedOverlayBounds('app');
+    const startBounds = savedApp
+        ? clampBoundsToWorkArea(savedApp, (screen.getDisplayMatching(savedApp) || screen.getPrimaryDisplay()).workArea, minSizeForMode('app'))
+        : getTopCenteredBounds(windowWidth, windowHeight);
 
     if (isWin) {
         try {
@@ -218,7 +230,11 @@ function createWindow(sendToRenderer, geminiSessionRef) {
         }
     }
 
-    attachFocusGuard(mainWindow, { markAltChordUsed });
+    attachFocusGuard(mainWindow, {
+        markAltChordUsed,
+        onResizeMove: (win, startBounds, edge, dx, dy) => applyWindowResize(win, startBounds, edge, dx, dy),
+        onResizeEnd: win => saveOverlayBounds(win),
+    });
 
     let hookStartedForWindow = false;
     const startHideShortcut = () => {
@@ -541,7 +557,12 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
     }
 }
 
-/** @param {'live'|'coding'} mode */
+/** @param {'app'|'live'|'coding'} mode */
+function minSizeForMode(mode) {
+    return mode === 'app' ? { minWidth: APP_MIN_WIDTH, minHeight: APP_MIN_HEIGHT } : { minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT };
+}
+
+/** @param {'app'|'live'|'coding'} mode */
 function savedOverlayBounds(mode) {
     const saved = storage.getPreferences().overlayBounds?.[mode];
     return saved && [saved.x, saved.y, saved.width, saved.height].every(Number.isFinite) ? saved : null;
@@ -553,62 +574,104 @@ function saveOverlayBounds(mainWindow) {
     storage.updatePreference('overlayBounds', overlayBounds);
 }
 
-/** Keeps the overlay on the display it is on, at least the minimum size. */
-function applyOverlayBounds(mainWindow, bounds) {
+/** Keeps the window on the display it is on, at least the minimum size for its mode. */
+function applyOverlayBounds(mainWindow, bounds, mode = overlayMode) {
     const display = screen.getDisplayMatching(bounds) || screen.getPrimaryDisplay();
-    const next = clampBoundsToWorkArea(bounds, display.workArea);
+    const next = clampBoundsToWorkArea(bounds, display.workArea, minSizeForMode(mode));
+    setWindowFrame(mainWindow, next.width, next.height, next.x, next.y);
+}
+
+function applyWindowResize(mainWindow, startBounds, edge, dx, dy) {
+    if (!startBounds || !mainWindow || mainWindow.isDestroyed()) return;
+    preMaximizeBounds = null;
+    const display = screen.getDisplayMatching(startBounds) || screen.getPrimaryDisplay();
+    const next = resizeBoundsInWorkArea(startBounds, String(edge || ''), Number(dx) || 0, Number(dy) || 0, display.workArea, minSizeForMode(overlayMode));
     setWindowFrame(mainWindow, next.width, next.height, next.x, next.y);
 }
 
 function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
     windowIpcContext = { mainWindow, sendToRenderer, geminiSessionRef };
 
-    // The overlay is resized from handles drawn on its edges, because a transparent frameless window has none.
-    ipcMain.on('overlay-resize-start', () => {
-        const { mainWindow } = windowIpcContext || {};
-        if (mainWindow && !mainWindow.isDestroyed()) resizeStart = mainWindow.getBounds();
-    });
-    ipcMain.on('overlay-resize', (event, { edge, dx, dy } = {}) => {
-        const { mainWindow } = windowIpcContext || {};
-        if (!resizeStart || !mainWindow || mainWindow.isDestroyed()) return;
-        applyOverlayBounds(mainWindow, resizeBounds(resizeStart, String(edge || ''), Number(dx) || 0, Number(dy) || 0));
-    });
-    ipcMain.on('overlay-resize-end', () => {
-        const { mainWindow } = windowIpcContext || {};
-        resizeStart = null;
-        if (mainWindow && !mainWindow.isDestroyed()) saveOverlayBounds(mainWindow);
-    });
-    // Dragging the top bar or Option+arrows moves the overlay; remember where it ended up.
+    // Dragging the top bar or Option+arrows moves the window; remember where it ended up.
     mainWindow.on('moved', () => {
         clearTimeout(saveBoundsTimer);
         saveBoundsTimer = setTimeout(() => !mainWindow.isDestroyed() && saveOverlayBounds(mainWindow), 300);
     });
     if (windowIpcRegistered) return;
     windowIpcRegistered = true;
+
+    // The frameless window is resized from handles drawn on its edges and corners.
+    ipcMain.on('overlay-resize-start', (event, { edge } = {}) => {
+        const { mainWindow } = windowIpcContext || {};
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (edge && startFocusGuardResize(edge)) {
+            resizeStart = null;
+            return;
+        }
+        resizeStart = mainWindow.getBounds();
+    });
+    ipcMain.on('overlay-resize', (event, { edge, dx, dy } = {}) => {
+        if (isFocusGuardResizing()) return;
+        const { mainWindow } = windowIpcContext || {};
+        applyWindowResize(mainWindow, resizeStart, edge, dx, dy);
+    });
+    ipcMain.on('overlay-resize-end', () => {
+        if (isFocusGuardResizing() || !resizeStart) return;
+        const { mainWindow } = windowIpcContext || {};
+        resizeStart = null;
+        if (mainWindow && !mainWindow.isDestroyed()) saveOverlayBounds(mainWindow);
+    });
     ipcMain.on('coding-layout', (event, coding) => {
         const { mainWindow } = windowIpcContext || {};
         if (!mainWindow || mainWindow.isDestroyed()) return;
         overlayMode = coding ? 'coding' : 'live';
+        preMaximizeBounds = null;
         const bounds = mainWindow.getBounds();
         const width = coding ? 1100 : 850;
         // With no saved size, grow or shrink around the current centre, so a window the user moved stays where it is.
         const next = savedOverlayBounds(overlayMode) || { ...bounds, x: bounds.x + Math.round((bounds.width - width) / 2), width };
-        applyOverlayBounds(mainWindow, next);
+        applyOverlayBounds(mainWindow, next, overlayMode);
     });
 
     ipcMain.on('view-changed', (event, view) => {
         const { mainWindow } = windowIpcContext || {};
-        if (!mainWindow) return;
-        if (!mainWindow.isDestroyed()) {
-            if (view === 'assistant') {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (view === 'assistant') {
+            if (overlayMode !== 'live' && overlayMode !== 'coding') {
                 overlayMode = 'live';
-                applyOverlayBounds(mainWindow, savedOverlayBounds('live') || getTopCenteredBounds(850, 400));
-            } else {
-                overlayMode = null;
-                const full = getTopCenteredBounds(1100, 800);
-                setWindowFrame(mainWindow, full.width, full.height, full.x, full.y);
-                setClickThrough(mainWindow, false);
+                preMaximizeBounds = null;
+                applyOverlayBounds(mainWindow, savedOverlayBounds('live') || getTopCenteredBounds(850, 400), 'live');
             }
+        } else {
+            const leavingLive = overlayMode !== 'app';
+            overlayMode = 'app';
+            if (leavingLive) {
+                preMaximizeBounds = null;
+                applyOverlayBounds(mainWindow, savedOverlayBounds('app') || getTopCenteredBounds(1100, 800), 'app');
+            }
+            setClickThrough(mainWindow, false);
+        }
+    });
+
+    ipcMain.handle('window-toggle-maximize', () => {
+        const { mainWindow } = windowIpcContext || {};
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const current = mainWindow.getBounds();
+        const display = screen.getDisplayMatching(current) || screen.getPrimaryDisplay();
+        const work = display.workArea;
+        const atWorkArea =
+            Math.abs(current.x - work.x) <= 2 &&
+            Math.abs(current.y - work.y) <= 2 &&
+            Math.abs(current.width - work.width) <= 2 &&
+            Math.abs(current.height - work.height) <= 2;
+        if (atWorkArea && preMaximizeBounds) {
+            const restore = preMaximizeBounds;
+            preMaximizeBounds = null;
+            applyOverlayBounds(mainWindow, restore, overlayMode);
+            saveOverlayBounds(mainWindow);
+        } else {
+            preMaximizeBounds = current;
+            setWindowFrame(mainWindow, work.width, work.height, work.x, work.y);
         }
     });
 

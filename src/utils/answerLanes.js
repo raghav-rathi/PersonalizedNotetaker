@@ -14,6 +14,11 @@ const UPDATE_MARKER = /^\s*[*_]*UPDATE[*_]*\s*:\s*[*_]*\s*$/i;
 const BACKCHANNEL =
     /^(?:(?:ok(?:ay)?|mm+[- ]?hmm+|m+hm+|uh[- ]?huh|hmm+|um+|uh+|yeah|yep|yup|yes|right|sure|cool|great|nice|perfect|alright|all right|got it|i see|sounds good|that sounds good|makes sense|that makes sense|fair enough|interesting|thanks|thank you|good|awesome|exactly|correct|understood)[\s,.!]*)+$/i;
 
+const SINGLE_SCREEN_LANE_INSTRUCTION = `SCREEN ROUTING (the app reads the first line of every reply, so follow it exactly)
+Start every reply with exactly one of these lines, then a line break, then the answer:
+LANE: MAIN for any question or request that needs an answer.
+LANE: NONE when nothing needs an answer: "okay", "mm-hmm", "sounds good", "go on", "take your time", small talk, or someone thinking out loud. Write nothing after that line.`;
+
 const LANE_INSTRUCTION = `SCREEN ROUTING (the app reads the first line of every reply, so follow it exactly)
 The app shows answers on two screens. The main screen holds my answer to the current main question, so I never lose my place in it. Follow-ups go to a second screen.
 Start every reply with exactly one of these lines, then a line break, then the answer:
@@ -82,15 +87,24 @@ function isBackchannel(text) {
 }
 
 /**
- * A reply without a header goes to the main screen, and so does a follow-up when nothing is on it yet.
+ * A reply without a header goes to the main screen, and so does a follow-up when nothing is on it yet
+ * or when two-screen routing is disabled for the active profile.
  * @param {'main'|'side'|'none'|null} requested
- * @param {{hasMainAnswer:boolean}} state
+ * @param {{hasMainAnswer:boolean, allowSide?:boolean}} state
  * @returns {'main'|'side'|'none'}
  */
-function resolveLane(requested, { hasMainAnswer }) {
+function resolveLane(requested, { hasMainAnswer, allowSide = true }) {
     if (requested === 'none') return 'none';
-    if (requested === 'side' && hasMainAnswer) return 'side';
+    if (requested === 'side' && allowSide && hasMainAnswer) return 'side';
     return 'main';
 }
 
-module.exports = { LANE_INSTRUCTION, parseLaneHeader, splitSideUpdate, isReplaceableAnswer, resolveLane, isBackchannel };
+module.exports = {
+    LANE_INSTRUCTION,
+    SINGLE_SCREEN_LANE_INSTRUCTION,
+    parseLaneHeader,
+    splitSideUpdate,
+    isReplaceableAnswer,
+    resolveLane,
+    isBackchannel,
+};

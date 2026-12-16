@@ -42,45 +42,155 @@ export class CheatingDaddyApp extends LitElement {
             overflow: hidden;
         }
 
-        /* The live overlay is resized from its edges; the top bar below them still drags it around */
+        /* All views are resized from handles on all edges and corners; visual hover highlights work even under Focus Guard */
         .resize-handle {
             position: fixed;
-            z-index: 1000;
+            z-index: 10000;
             -webkit-app-region: no-drag;
+        }
+        .resize-handle::after {
+            content: '';
+            position: absolute;
+            opacity: 0;
+            background: var(--accent);
+            border-radius: 2px;
+            pointer-events: none;
+            transition: opacity 120ms ease;
+        }
+        .resize-handle:hover::after,
+        .resize-handle.resizing::after {
+            opacity: 0.75;
         }
         .resize-handle.left,
         .resize-handle.right {
-            top: 36px;
-            bottom: 0;
-            width: 5px;
+            top: 12px;
+            bottom: 16px;
+            width: 7px;
             cursor: ew-resize;
         }
         .resize-handle.left {
             left: 0;
         }
+        .resize-handle.left::after {
+            left: 1px;
+            top: 8px;
+            bottom: 8px;
+            width: 2px;
+        }
         .resize-handle.right {
             right: 0;
         }
-        .resize-handle.bottom {
-            left: 0;
-            right: 0;
-            bottom: 0;
-            height: 5px;
+        .resize-handle.right::after {
+            right: 1px;
+            top: 8px;
+            bottom: 8px;
+            width: 2px;
+        }
+        .resize-handle.top {
+            top: 0;
+            left: 12px;
+            right: 12px;
+            height: 6px;
             cursor: ns-resize;
         }
-        .resize-handle.bottom-left,
-        .resize-handle.bottom-right {
+        .resize-handle.top::after {
+            top: 1px;
+            left: 8px;
+            right: 8px;
+            height: 2px;
+        }
+        .resize-handle.bottom {
+            left: 16px;
+            right: 18px;
             bottom: 0;
+            height: 7px;
+            cursor: ns-resize;
+        }
+        .resize-handle.bottom::after {
+            bottom: 1px;
+            left: 8px;
+            right: 8px;
+            height: 2px;
+        }
+        .resize-handle.top-left,
+        .resize-handle.top-right {
+            top: 0;
             width: 12px;
             height: 12px;
         }
-        .resize-handle.bottom-left {
+        .resize-handle.top-left {
             left: 0;
+            cursor: nwse-resize;
+        }
+        .resize-handle.top-left::after {
+            top: 2px;
+            left: 2px;
+            width: 8px;
+            height: 8px;
+            background: transparent;
+            border-top: 2px solid var(--accent);
+            border-left: 2px solid var(--accent);
+            border-top-left-radius: 4px;
+        }
+        .resize-handle.top-right {
+            right: 0;
             cursor: nesw-resize;
         }
+        .resize-handle.top-right::after {
+            top: 2px;
+            right: 2px;
+            width: 8px;
+            height: 8px;
+            background: transparent;
+            border-top: 2px solid var(--accent);
+            border-right: 2px solid var(--accent);
+            border-top-right-radius: 4px;
+        }
+        .resize-handle.bottom-left {
+            bottom: 0;
+            left: 0;
+            width: 16px;
+            height: 16px;
+            cursor: nesw-resize;
+        }
+        .resize-handle.bottom-left::after {
+            bottom: 2px;
+            left: 2px;
+            width: 9px;
+            height: 9px;
+            background: transparent;
+            border-bottom: 2px solid var(--accent);
+            border-left: 2px solid var(--accent);
+            border-bottom-left-radius: 4px;
+        }
         .resize-handle.bottom-right {
+            bottom: 0;
             right: 0;
+            width: 18px;
+            height: 18px;
             cursor: nwse-resize;
+            display: flex;
+            align-items: flex-end;
+            justify-content: flex-end;
+            padding: 3px;
+            color: var(--text-muted);
+        }
+        .resize-handle.bottom-right::after {
+            display: none;
+        }
+        .resize-grip {
+            width: 10px;
+            height: 10px;
+            opacity: 0.55;
+            pointer-events: none;
+            transition:
+                opacity 120ms ease,
+                color 120ms ease;
+        }
+        .resize-handle.bottom-right:hover .resize-grip,
+        .resize-handle.bottom-right.resizing .resize-grip {
+            opacity: 1;
+            color: var(--accent);
         }
 
         .top-drag-bar {
@@ -425,6 +535,10 @@ export class CheatingDaddyApp extends LitElement {
             overflow-x: hidden;
         }
 
+        .content-inner:not(.live) {
+            margin-right: 6px;
+        }
+
         .content-inner.live {
             overflow: hidden;
             display: flex;
@@ -524,6 +638,7 @@ export class CheatingDaddyApp extends LitElement {
         _storageLoaded: { state: true },
         _updateAvailable: { state: true },
         _whisperDownloading: { state: true },
+        _resizingEdge: { state: true },
     };
 
     constructor() {
@@ -551,6 +666,7 @@ export class CheatingDaddyApp extends LitElement {
         this._timerInterval = null;
         this._updateAvailable = false;
         this._whisperDownloading = false;
+        this._resizingEdge = '';
         this._localVersion = '';
         this._sessionController = null;
         // Cards live in parallel arrays: text (responses), turn id, screen ('main' or 'side') and label.
@@ -747,8 +863,14 @@ export class CheatingDaddyApp extends LitElement {
         });
     }
 
+    _usesTwoPartScreen(profile = this.selectedProfile, codingMode = this.codingMode) {
+        if (!window.require) return true;
+        return window.require('./utils/profileModes').usesTwoPartScreen(profile, { codingMode });
+    }
+
     _applyAnswerEvent(event) {
         if (!event?.turnId) return;
+        const normalizedEvent = !this._usesTwoPartScreen() && event.lane === 'side' ? { ...event, lane: 'main' } : event;
         const { applyAnswerEvent } = window.require('./utils/answerEvents');
         const state = {
             responses: this.responses,
@@ -757,7 +879,7 @@ export class CheatingDaddyApp extends LitElement {
             labels: this._answerLabels,
             sequences: this._answerSequences,
         };
-        const next = applyAnswerEvent(state, event);
+        const next = applyAnswerEvent(state, normalizedEvent);
         if (next === state) return;
         const isNew = next.turnIds.length > state.turnIds.length;
         // A question re-asked with more words can move its card to the other screen; treat that like a new card.
@@ -810,7 +932,9 @@ export class CheatingDaddyApp extends LitElement {
     }
 
     switchScreen(screen) {
-        if ((screen !== 'main' && screen !== 'side') || screen === this.activeScreen) return;
+        if (screen !== 'main' && screen !== 'side') return;
+        if (screen === 'side' && !this._usesTwoPartScreen()) return;
+        if (screen === this.activeScreen) return;
         this.activeScreen = screen;
         this._unseen = { ...this._unseen, [screen]: 0 };
     }
@@ -892,6 +1016,13 @@ export class CheatingDaddyApp extends LitElement {
         }
     }
 
+    async _handleMaximize() {
+        if (window.require) {
+            const { ipcRenderer } = window.require('electron');
+            await ipcRenderer.invoke('window-toggle-maximize');
+        }
+    }
+
     async handleHideToggle() {
         if (window.require) {
             const { ipcRenderer } = window.require('electron');
@@ -936,9 +1067,11 @@ export class CheatingDaddyApp extends LitElement {
             if (!(await cheatingDaddy.initializeLocal(this.selectedProfile))) throw new Error('Local AI failed to start');
             return 'local';
         }
-        const apiKey = await cheatingDaddy.storage.getApiKey();
-        if (!apiKey) throw new Error('Gemini API key is required');
-        if (!(await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage))) throw new Error('Gemini failed to connect');
+        const creds = await cheatingDaddy.storage.getCredentials();
+        if (!creds.openrouterKey?.trim()) throw new Error('OpenRouter API key is required');
+        if (!(await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage))) {
+            throw new Error('OpenRouter Realtime failed to connect');
+        }
         return 'byok';
     }
 
@@ -996,6 +1129,7 @@ export class CheatingDaddyApp extends LitElement {
 
     async handleProfileChange(profile) {
         this.selectedProfile = profile;
+        if (!this._usesTwoPartScreen(profile, this.codingMode)) this.activeScreen = 'main';
         await cheatingDaddy.storage.updatePreference('selectedProfile', profile);
     }
 
@@ -1144,6 +1278,7 @@ export class CheatingDaddyApp extends LitElement {
                         .screen=${this.activeScreen}
                         .currentResponseIndex=${screen.focusIndex}
                         .selectedProfile=${this.selectedProfile}
+                        .codingMode=${this.codingMode}
                         .onSendText=${msg => this.handleSendText(msg)}
                         .shouldAnimateResponse=${this.shouldAnimateResponse}
                         @response-index-changed=${this.handleResponseIndexChanged}
@@ -1293,6 +1428,8 @@ export class CheatingDaddyApp extends LitElement {
             exam: 'Exam',
         };
 
+        const twoPart = this._usesTwoPartScreen();
+
         return html`
             <div class="live-bar">
                 <div class="live-bar-left">
@@ -1310,31 +1447,39 @@ export class CheatingDaddyApp extends LitElement {
                     <span class="live-bar-mode ${this.codingMode ? 'coding' : ''}">
                         ${this.codingMode ? 'Coding' : profileLabels[this.selectedProfile] || 'Session'}
                     </span>
-                    <span class="screen-tabs">
-                        ${[
-                            ['main', 'Main'],
-                            ['side', 'Follow-ups'],
-                        ].map(
-                            ([screen, name]) => html`
-                                <button
-                                    class="screen-tab ${screen === this.activeScreen && !this._contextOpen ? 'active' : ''}"
-                                    @click=${() => {
-                                        this._contextOpen = false;
-                                        this.switchScreen(screen);
-                                    }}
-                                >
-                                    ${name}${this._unseen[screen] ? html`<span class="screen-new">${this._unseen[screen]} new</span>` : ''}
-                                </button>
-                            `
-                        )}
-                        ${
-                            this.selectedProfile === 'meeting'
-                                ? html`<button class="screen-tab ${this._contextOpen ? 'active' : ''}" @click=${() => this._toggleMeetingContext()}>
-                                      Context
-                                  </button>`
-                                : ''
-                        }
-                    </span>
+                    ${
+                        twoPart || this.selectedProfile === 'meeting'
+                            ? html`<span class="screen-tabs">
+                                  ${
+                                      twoPart
+                                          ? [
+                                                ['main', 'Main'],
+                                                ['side', 'Follow-ups'],
+                                            ].map(
+                                                ([screen, name]) => html`
+                                                    <button
+                                                        class="screen-tab ${screen === this.activeScreen && !this._contextOpen ? 'active' : ''}"
+                                                        @click=${() => {
+                                                            this._contextOpen = false;
+                                                            this.switchScreen(screen);
+                                                        }}
+                                                    >
+                                                        ${name}${this._unseen[screen] ? html`<span class="screen-new">${this._unseen[screen]} new</span>` : ''}
+                                                    </button>
+                                                `
+                                            )
+                                          : ''
+                                  }
+                                  ${
+                                      this.selectedProfile === 'meeting'
+                                          ? html`<button class="screen-tab ${this._contextOpen ? 'active' : ''}" @click=${() => this._toggleMeetingContext()}>
+                                                Context
+                                            </button>`
+                                          : ''
+                                  }
+                              </span>`
+                            : ''
+                    }
                 </div>
                 <div class="live-bar-right">
                     ${this.statusText ? html`<span class="live-bar-text optional">${this.statusText}</span>` : ''}
@@ -1360,7 +1505,7 @@ export class CheatingDaddyApp extends LitElement {
                     <div class="traffic-lights">
                         <button class="traffic-light close" @click=${() => this.handleClose()} title="Close"></button>
                         <button class="traffic-light minimize" @click=${() => this._handleMinimize()} title="Minimize"></button>
-                        <button class="traffic-light maximize" title="Maximize"></button>
+                        <button class="traffic-light maximize" @click=${() => this._handleMaximize()} title="Resize to fit"></button>
                     </div>
                     <div class="drag-region"></div>
                 </div>
@@ -1383,28 +1528,43 @@ export class CheatingDaddyApp extends LitElement {
                         }
                     </div>
                 </div>
-                ${
-                    isLive
-                        ? ['left', 'right', 'bottom', 'bottom-left', 'bottom-right'].map(
-                              edge => html`<div class="resize-handle ${edge}" @pointerdown=${e => this._startResize(e, edge)}></div>`
-                          )
-                        : ''
-                }
+                ${['top', 'right', 'bottom', 'left', 'top-left', 'top-right', 'bottom-left', 'bottom-right'].map(
+                    edge => html`
+                        <div
+                            class="resize-handle ${edge} ${this._resizingEdge === edge ? 'resizing' : ''}"
+                            data-resize-edge=${edge}
+                            title="Drag to resize"
+                            @pointerdown=${e => this._startResize(e, edge)}
+                        >
+                            ${
+                                edge === 'bottom-right'
+                                    ? html`<svg class="resize-grip" viewBox="0 0 12 12" aria-hidden="true">
+                                          <path d="M11 3L3 11M11 7L7 11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                                      </svg>`
+                                    : ''
+                            }
+                        </div>
+                    `
+                )}
             </div>
         `;
     }
 
-    // Main moves the window; screen coordinates stay right while the window changes under the pointer.
+    // Main moves the window; under Focus Guard the tap drives screen coordinates directly in main.
     _startResize(event, edge) {
         if (!window.require || event.button !== 0) return;
         event.preventDefault();
         const { ipcRenderer } = window.require('electron');
         const handle = event.currentTarget;
-        handle.setPointerCapture(event.pointerId);
+        try {
+            handle.setPointerCapture(event.pointerId);
+        } catch {}
+        this._resizingEdge = edge;
         const startX = event.screenX;
         const startY = event.screenY;
         let frame = 0;
         let last = null;
+        let ended = false;
         const move = moveEvent => {
             last = { edge, dx: moveEvent.screenX - startX, dy: moveEvent.screenY - startY };
             frame ||= requestAnimationFrame(() => {
@@ -1413,9 +1573,13 @@ export class CheatingDaddyApp extends LitElement {
             });
         };
         const end = () => {
+            if (ended) return;
+            ended = true;
+            this._resizingEdge = '';
             handle.removeEventListener('pointermove', move);
             handle.removeEventListener('pointerup', end);
             handle.removeEventListener('pointercancel', end);
+            window.removeEventListener('mouseup', end, true);
             cancelAnimationFrame(frame);
             if (last) ipcRenderer.send('overlay-resize', last);
             ipcRenderer.send('overlay-resize-end');
@@ -1423,7 +1587,8 @@ export class CheatingDaddyApp extends LitElement {
         handle.addEventListener('pointermove', move);
         handle.addEventListener('pointerup', end);
         handle.addEventListener('pointercancel', end);
-        ipcRenderer.send('overlay-resize-start');
+        window.addEventListener('mouseup', end, true);
+        ipcRenderer.send('overlay-resize-start', { edge });
     }
 }
 

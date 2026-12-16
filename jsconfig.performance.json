@@ -18,10 +18,10 @@
         "src/utils/answerEvents.js",
         "src/utils/questionMerge.js",
         "src/utils/answerModel.js",
-        "src/utils/liveTurnWatchdog.js",
         "src/utils/windowBounds.js",
+        "src/utils/profileModes.js",
         "src/utils/focusGuardState.js",
-        "src/utils/geminiLiveTransport.js",
+        "src/utils/openRouterRealtime.js",
         "src/utils/diagnostics.js"
     ]
 }

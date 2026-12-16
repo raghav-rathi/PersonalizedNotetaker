@@ -94,3 +94,28 @@ test('Live screen context adds the image and analysis without completing a turn'
     assert.deepEqual(payload.turns[0].parts[0], { inlineData: { mimeType: 'image/jpeg', data: 'img' } });
     assert.equal(payload.turns[0].parts[1].text, '[Screen analysis shown to the user]\nThe answer is B.');
 });
+
+test('non-interview profiles use their profile prompt and custom instructions without interview split rules', () => {
+    const { buildScreenAnalysisRequest } = require('./analyzeScreenSend');
+    const request = buildScreenAnalysisRequest({
+        data: 'img',
+        profile: 'exam',
+        customPrompt: 'Always output optimal Python code and Big-O only.',
+    });
+    assert.match(request.config.systemInstruction, /exam assistant/i);
+    assert.match(request.config.systemInstruction, /Always output optimal Python code and Big-O only\./);
+    assert.doesNotMatch(request.config.systemInstruction, /Talk like an SDE-2 pairing on Zoom/);
+    assert.doesNotMatch(request.config.systemInstruction, /in the code column/);
+    assert.equal(request.contents[0].parts[1].text, 'Request: Analyze this screenshot and give the direct answer following the instructions.');
+});
+
+test('tech interview screen analysis keeps interview rules and appends custom instructions when provided', () => {
+    const { buildScreenAnalysisRequest, SCREEN_ANALYSIS_INSTRUCTION } = require('./analyzeScreenSend');
+    const request = buildScreenAnalysisRequest({
+        data: 'img',
+        profile: 'coding',
+        customPrompt: 'Use Python 3 for all code.',
+    });
+    assert.ok(request.config.systemInstruction.startsWith(SCREEN_ANALYSIS_INSTRUCTION));
+    assert.match(request.config.systemInstruction, /Use Python 3 for all code\./);
+});

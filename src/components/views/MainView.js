@@ -489,9 +489,9 @@ export class MainView extends LitElement {
         // Internal state
         _mode: { state: true },
         _token: { state: true },
-        _geminiKey: { state: true },
         _groqKey: { state: true },
         _openrouterKey: { state: true },
+        _transcriptionModel: { state: true },
         _answerModel: { state: true },
         _reasoningEffort: { state: true },
         _tokenError: { state: true },
@@ -514,9 +514,9 @@ export class MainView extends LitElement {
 
         this._mode = 'cloud';
         this._token = '';
-        this._geminiKey = '';
         this._groqKey = '';
         this._openrouterKey = '';
+        this._transcriptionModel = 'elevenlabs/scribe-v3-live';
         this._answerModel = '';
         this._reasoningEffort = 'low';
         this._tokenError = false;
@@ -546,9 +546,9 @@ export class MainView extends LitElement {
 
             // Load keys
             this._token = creds.cloudToken || '';
-            this._geminiKey = await cheatingDaddy.storage.getApiKey().catch(() => '') || '';
             this._groqKey = await cheatingDaddy.storage.getGroqApiKey().catch(() => '') || '';
             this._openrouterKey = creds.openrouterKey || '';
+            this._transcriptionModel = window.require('./utils/openRouterRealtime').transcriptionModelById(prefs.transcriptionModel).id;
             this._answerModel = window.require('./utils/answerModel').answerModelById(prefs.answerModel).id;
             this._reasoningEffort = window.require('./utils/answerModel').thinkingEffortById(prefs.reasoningEffort).id;
 
@@ -712,13 +712,6 @@ export class MainView extends LitElement {
         this.requestUpdate();
     }
 
-    async _saveGeminiKey(val) {
-        this._geminiKey = val;
-        this._keyError = false;
-        await cheatingDaddy.storage.setApiKey(val);
-        this.requestUpdate();
-    }
-
     async _saveGroqKey(val) {
         this._groqKey = val;
         await cheatingDaddy.storage.setGroqApiKey(val);
@@ -727,10 +720,17 @@ export class MainView extends LitElement {
 
     async _saveOpenRouterKey(val) {
         this._openrouterKey = val;
+        this._keyError = false;
         try {
             const creds = await cheatingDaddy.storage.getCredentials().catch(() => ({}));
             await cheatingDaddy.storage.setCredentials({ ...creds, openrouterKey: val });
         } catch (e) {}
+        this.requestUpdate();
+    }
+
+    async _saveTranscriptionModel(val) {
+        this._transcriptionModel = val;
+        await cheatingDaddy.storage.updatePreference('transcriptionModel', val);
         this.requestUpdate();
     }
 
@@ -780,7 +780,7 @@ export class MainView extends LitElement {
                 return;
             }
         } else if (this._mode === 'byok') {
-            if (!this._geminiKey.trim()) {
+            if (!this._openrouterKey.trim()) {
                 this._keyError = true;
                 this.requestUpdate();
                 return;
@@ -865,7 +865,7 @@ export class MainView extends LitElement {
             <div class="mode-cards">
                 <div class="mode-card" @click=${() => this._saveMode('byok')}>
                     <span class="mode-card-title">Use your API keys</span>
-                    <span class="mode-card-desc">Bring your own Gemini / Groq keys</span>
+                    <span class="mode-card-desc">Bring your own OpenRouter key</span>
                 </div>
                 <div class="mode-card" @click=${() => this._saveMode('local')}>
                     <span class="mode-card-title">Use local AI</span>
@@ -880,30 +880,28 @@ export class MainView extends LitElement {
     _renderByokMode() {
         return html`
             <div class="form-group">
-                <label class="form-label">Gemini API Key</label>
-                <input
-                    type="password"
-                    placeholder="Required"
-                    .value=${this._geminiKey}
-                    @input=${e => this._saveGeminiKey(e.target.value)}
-                    class=${this._keyError ? 'error' : ''}
-                />
-                <div class="form-hint">
-                    <span class="link" @click=${() => this.onExternalLink('https://aistudio.google.com/apikey')}>Get Gemini key</span>
-                </div>
-            </div>
-
-            <div class="form-group">
                 <label class="form-label">OpenRouter API Key</label>
                 <input
                     type="password"
-                    placeholder="Optional, the answer model below writes the answers"
+                    placeholder="Required"
                     .value=${this._openrouterKey}
                     @input=${e => this._saveOpenRouterKey(e.target.value)}
+                    class=${this._keyError ? 'error' : ''}
                 />
                 <div class="form-hint">
                     <span class="link" @click=${() => this.onExternalLink('https://openrouter.ai/settings/keys')}>Get OpenRouter key</span>
                 </div>
+            </div>
+
+            <div class="form-group">
+                <label class="form-label">Transcription Model</label>
+                <select
+                    .value=${this._transcriptionModel}
+                    @change=${e => this._saveTranscriptionModel(e.target.value)}
+                >
+                    ${window.require('./utils/openRouterRealtime').TRANSCRIPTION_MODELS.map(model => html`<option value=${model.id} ?selected=${this._transcriptionModel === model.id}>${model.label}</option>`)}
+                </select>
+                <div class="form-hint">Listens and transcribes via OpenRouter Realtime. Applies from the next session.</div>
             </div>
 
             <div class="form-group">
@@ -914,7 +912,7 @@ export class MainView extends LitElement {
                 >
                     ${window.require('./utils/answerModel').ANSWER_MODELS.map(model => html`<option value=${model.id} ?selected=${this._answerModel === model.id}>${model.label}</option>`)}
                 </select>
-                <div class="form-hint">Used when an OpenRouter key is saved. Applies from the next session.</div>
+                <div class="form-hint">Writes answers via OpenRouter (falls back to Gemini 3.8 Flash on OpenRouter). Applies from the next session.</div>
             </div>
 
             <div class="form-group">
